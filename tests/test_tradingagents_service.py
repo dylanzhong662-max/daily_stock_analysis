@@ -22,6 +22,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from api.v1.endpoints import tradingagents as ta_endpoint
+from src.services import tradingagents_tasks as ta_tasks
 from src.services import tradingagents_service as svc
 from src.services.tradingagents_service import (
     TradingAgentsError,
@@ -90,6 +91,11 @@ def _default_ta_config():
         "backend_url": None,
         "output_language": "English",
     }
+
+
+def _skip_gpt_structured_output():
+    """假 tradingagents 包里没有 llm_clients；这个补丁不吞异常，analyze 测试里跳过它（不留全局安装状态）。"""
+    return patch("src.services.tradingagents_proxy.install_gpt_structured_output")
 
 
 def _fake_tradingagents_modules(graph_cls):
@@ -284,7 +290,8 @@ class ServiceTest(unittest.TestCase):
             graph.save_reports.return_value = report_md
             graph_cls = MagicMock(return_value=graph)
 
-            with _clean_env(), patch.dict(sys.modules, _fake_tradingagents_modules(graph_cls)):
+            with _clean_env(), patch.dict(sys.modules, _fake_tradingagents_modules(graph_cls)), \
+                    _skip_gpt_structured_output():
                 service = TradingAgentsService(_config(litellm_model="anthropic/claude-sonnet-5"))
                 result = service.analyze("hk00700", trade_date="2026-09-01")
 
@@ -299,6 +306,35 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(result["sentiment_report"], "")
         self.assertTrue(result["report_html_path"].endswith("complete_report.html"))
         self.assertIn("Overweight", svc.format_notification(result))
+        self.assertIsNone(result["audit"])  # 未启用审计
+        self.assertNotIn("数据审计", svc.format_notification(result))
+
+    def _analyze_with_audit(self, run_audit):
+        with tempfile.TemporaryDirectory() as tmp:
+            report_md = Path(tmp) / "complete_report.md"
+            report_md.write_text("# report", encoding="utf-8")
+            graph = MagicMock()
+            graph.propagate.return_value = ({"final_trade_decision": "**Rating**: Hold"}, "Hold")
+            graph.save_reports.return_value = report_md
+            with _clean_env(), patch.dict(sys.modules, _fake_tradingagents_modules(MagicMock(return_value=graph))), \
+                    patch("src.services.tradingagents_audit.run_audit", run_audit), _skip_gpt_structured_output():
+                return TradingAgentsService(_config(litellm_model="anthropic/claude-sonnet-5")).analyze(
+                    "AAPL", trade_date="2026-09-01")
+
+    def test_audit_failure_does_not_fail_research(self):
+        result = self._analyze_with_audit(MagicMock(side_effect=RuntimeError("judge down")))
+        self.assertEqual(result["rating"], "Hold")
+        self.assertIsNone(result["audit"])
+
+    def test_audit_counts_in_result_and_notification(self):
+        counts = {"checked": 6, "verified": 3, "mismatch": 2, "unsupported": 1}
+        run_audit = MagicMock(return_value=counts)
+        result = self._analyze_with_audit(run_audit)
+        self.assertEqual(result["audit"], counts)
+        self.assertEqual(run_audit.call_args.kwargs, {"ticker": "AAPL", "trade_date": "2026-09-01"})
+        text = svc.format_notification(result)
+        self.assertIn("**数据审计**：⚠️ 核对 6 条关键数字", text)
+        self.assertIn("❌ 2 条与原始数据不符", text)
 
 
 class EndpointTest(unittest.TestCase):
@@ -318,17 +354,21 @@ class EndpointTest(unittest.TestCase):
     def test_start_task_submits_background_job(self):
         queue = MagicMock()
         queue.submit_background_task.return_value = SimpleNamespace(
-            task_id="t1", trace_id="t1", status="pending", message="TradingAgents 研究任务已提交"
+            task_id="t1", trace_id="t1", status="pending", message="TradingAgents 研究任务已提交", stock_code="AAPL"
         )
+        queue._futures = {}
         with (
             patch.object(ta_endpoint.TradingAgentsService, "ensure_ready", return_value=None),
-            patch.object(ta_endpoint, "get_task_queue", return_value=queue),
+            patch.object(ta_tasks, "get_task_queue", return_value=queue),
+            patch.object(ta_tasks, "_queue", []),
+            patch.object(ta_tasks, "_keys", {}),
         ):
             response = self._client(_config()).post(
                 "/api/v1/tradingagents/tasks", json={"stock_code": "AAPL", "analysts": ["market"]}
             )
         self.assertEqual(response.status_code, 202)
         self.assertEqual(response.json()["task_id"], "t1")
+        self.assertEqual([t["task_id"] for t in response.json()["tasks"]], ["t1"])
         kwargs = queue.submit_background_task.call_args.kwargs
         self.assertEqual(kwargs["report_type"], "tradingagents")
         self.assertEqual(kwargs["stock_code"], "AAPL")
@@ -450,11 +490,50 @@ class ReportsApiTest(unittest.TestCase):
         self.assertEqual(client.get("/api/v1/tradingagents/reports/..%2F..%2Fetc").status_code, 404)
 
 
-class SingleRunGuardTest(unittest.TestCase):
+class ResearchQueueTest(unittest.TestCase):
+    """真实的 AnalysisTaskQueue + 研究队列：提交即返回、同一时间只跑一只、按顺序执行。"""
+
     def setUp(self):
-        patcher = patch.object(ta_endpoint, "_running_task_id", None)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        import threading
+
+        from src.services.task_queue import AnalysisTaskQueue
+
+        # 单例之外的独立实例，避免和其他测试共享任务表
+        self.queue = object.__new__(AnalysisTaskQueue)
+        AnalysisTaskQueue.__init__(self.queue, max_workers=1)
+        self.release = threading.Event()
+        self.running, self.max_running, self.order = 0, 0, []
+        self.lock = threading.Lock()
+        for name, value in (("_queue", []), ("_keys", {}), ("_futures", {}), ("_finished", []),
+                            ("_running_task_id", None), ("_executor", None)):
+            patcher = patch.object(ta_tasks, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        for target in (ta_tasks, ta_endpoint):
+            patcher = patch.object(target, "get_task_queue", return_value=self.queue)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.addCleanup(lambda: ta_tasks._executor and ta_tasks._executor.shutdown(wait=True))
+        self.addCleanup(self.release.set)
+
+    def _service(self):
+        test = self
+
+        class Service:
+            def ensure_ready(self):
+                return None
+
+            def analyze(self, code, **kwargs):
+                with test.lock:
+                    test.running += 1
+                    test.max_running = max(test.max_running, test.running)
+                    test.order.append(code)
+                test.release.wait(5)
+                with test.lock:
+                    test.running -= 1
+                return {"rating": "Hold", "report_id": f"{code}_20261105_000000", "code": code}
+
+        return Service()
 
     def _client(self):
         app = FastAPI()
@@ -462,52 +541,93 @@ class SingleRunGuardTest(unittest.TestCase):
         app.dependency_overrides[ta_endpoint.get_config_dep] = lambda: _config()
         return TestClient(app)
 
-    def test_second_task_rejected_while_first_running(self):
-        from src.services.task_queue import TaskStatus as QueueTaskStatus
+    def _wait(self, predicate):
+        import time
 
-        queue = MagicMock()
-        queue.submit_background_task.side_effect = lambda run, **kw: SimpleNamespace(
-            task_id=kw["task_id"], trace_id=kw["task_id"], status="pending", message="ok"
-        )
-        queue.get_task.return_value = SimpleNamespace(status=QueueTaskStatus.PROCESSING, report_type="tradingagents")
+        for _ in range(200):
+            if predicate():
+                return
+            time.sleep(0.02)
+        self.fail("condition not reached")
+
+    def test_tasks_queue_up_and_run_one_at_a_time_in_order(self):
+        service = self._service()
+        tasks = [ta_tasks.submit_research(service, code) for code in ("AAPL", "MSFT", "NVDA")]
+        self.assertTrue(all(t.status.value == "pending" for t in tasks))
+        self._wait(lambda: ta_tasks.active_task_id() == tasks[0].task_id)
+        self.assertEqual(ta_tasks.queue_position(tasks[2].task_id), 2)
+        self.assertEqual([t.stock_code for t in ta_tasks.list_research_tasks()["queue"]], ["AAPL", "MSFT", "NVDA"])
+        self.release.set()
+        self._wait(lambda: not ta_tasks.list_research_tasks()["queue"])
+        self.assertEqual(self.order, ["AAPL", "MSFT", "NVDA"])
+        self.assertEqual(self.max_running, 1)
+        recent = ta_tasks.list_research_tasks()["recent"]
+        self.assertEqual([t.stock_code for t in recent], ["NVDA", "MSFT", "AAPL"])
+        self.assertIsNone(ta_tasks.active_task_id())
+
+    def test_duplicates_queue_limit_and_cancel(self):
+        service = self._service()
+        first = ta_tasks.submit_research(service, "AAPL")
+        with self.assertRaises(ta_tasks.TradingAgentsQueueError) as dup:
+            ta_tasks.submit_research(service, "aapl")
+        self.assertEqual((dup.exception.code, dup.exception.task_id), ("tradingagents_duplicate", first.task_id))
+        ta_tasks.submit_research(service, "AAPL", trade_date="2026-11-03")  # 不同研究日可以
+        queued = ta_tasks.submit_research(service, "MSFT")
+        self._wait(lambda: ta_tasks.active_task_id() == first.task_id)
+        with self.assertRaises(ta_tasks.TradingAgentsQueueError) as running:
+            ta_tasks.cancel_research(first.task_id)
+        self.assertEqual(running.exception.code, "tradingagents_task_running")
+        cancelled = ta_tasks.cancel_research(queued.task_id)
+        self.assertEqual(cancelled.status.value, "cancelled")
+        with patch.object(ta_tasks, "MAX_QUEUED", 2):
+            with self.assertRaises(ta_tasks.TradingAgentsQueueError) as full:
+                ta_tasks.submit_research(service, "NVDA")
+        self.assertEqual(full.exception.code, "tradingagents_queue_full")
+        self.release.set()
+        self._wait(lambda: not ta_tasks.list_research_tasks()["queue"])
+        self.assertNotIn("MSFT", self.order)
+
+    def test_endpoint_accepts_several_codes_and_lists_and_cancels(self):
+        service = self._service()
         with (
-            patch.object(ta_endpoint.TradingAgentsService, "ensure_ready", return_value=None),
-            patch.object(ta_endpoint, "get_task_queue", return_value=queue),
+            patch.object(ta_endpoint, "TradingAgentsService", return_value=service),
+            patch.object(ta_endpoint, "apply_deep_model", return_value={}),
         ):
             client = self._client()
-            first = client.post("/api/v1/tradingagents/tasks", json={"stock_code": "AAPL"})
-            self.assertEqual(first.status_code, 202)
-            running = client.get("/api/v1/tradingagents/running").json()["task_id"]
-            self.assertEqual(running, first.json()["task_id"])
-            second = client.post("/api/v1/tradingagents/tasks", json={"stock_code": "MSFT"})
-            self.assertEqual(second.status_code, 409)
-            self.assertEqual(second.json()["detail"]["error"], "tradingagents_busy")
-            self.assertEqual(second.json()["detail"]["detail"]["task_id"], running)
+            response = client.post("/api/v1/tradingagents/tasks", json={"stock_code": "AAPL, msft，NVDA,AAPL"})
+            self.assertEqual(response.status_code, 202)
+            body = response.json()
+            self.assertEqual([t["stock_code"] for t in body["tasks"]], ["AAPL", "MSFT", "NVDA"])
+            self.assertEqual(body["task_id"], body["tasks"][0]["task_id"])
+            self.assertEqual([t["position"] for t in body["tasks"]], [0, 1, 2])
+            again = client.post("/api/v1/tradingagents/tasks", json={"stock_code": "MSFT"})
+            self.assertEqual(again.status_code, 409)
+            self.assertEqual(again.json()["detail"]["error"], "tradingagents_duplicate")
+            self._wait(lambda: ta_tasks.active_task_id() is not None)
+            listed = client.get("/api/v1/tradingagents/tasks").json()
+            self.assertEqual([t["status"] for t in listed["queue"]], ["processing", "pending", "pending"])
+            nvda = body["tasks"][2]["task_id"]
+            self.assertEqual(client.delete(f"/api/v1/tradingagents/tasks/{nvda}").json()["status"], "cancelled")
+            running_id = body["tasks"][0]["task_id"]
+            self.assertEqual(client.delete(f"/api/v1/tradingagents/tasks/{running_id}").status_code, 409)
+            self.assertEqual(client.get("/api/v1/tradingagents/running").json()["task_id"], running_id)
+            too_many = ",".join(f"T{i}" for i in range(11))
+            self.assertEqual(client.post("/api/v1/tradingagents/tasks", json={"stock_code": too_many}).status_code, 400)
+            self.release.set()
+            self._wait(lambda: not client.get("/api/v1/tradingagents/tasks").json()["queue"])
+            recent = client.get("/api/v1/tradingagents/tasks").json()["recent"]
+            done = next(t for t in recent if t["stock_code"] == "AAPL")
+            self.assertEqual((done["rating"], done["report_id"]), ("Hold", "AAPL_20261105_000000"))
 
-            # 第一个任务结束后可以再提交
-            queue.get_task.return_value = SimpleNamespace(status=QueueTaskStatus.COMPLETED, report_type="tradingagents")
-            self.assertIsNone(client.get("/api/v1/tradingagents/running").json()["task_id"])
-            self.assertEqual(client.post("/api/v1/tradingagents/tasks", json={"stock_code": "MSFT"}).status_code, 202)
+    def test_failed_research_leaves_the_queue(self):
+        class Boom:
+            def analyze(self, code, **kwargs):
+                raise RuntimeError("boom")
 
-    def test_guard_released_after_run_finishes(self):
-        captured = {}
-        queue = MagicMock()
-
-        def submit(run, **kw):
-            captured["run"] = run
-            return SimpleNamespace(task_id=kw["task_id"], trace_id=kw["task_id"], status="pending", message="ok")
-
-        queue.submit_background_task.side_effect = submit
-        with (
-            patch.object(ta_endpoint.TradingAgentsService, "ensure_ready", return_value=None),
-            patch.object(ta_endpoint.TradingAgentsService, "analyze", side_effect=RuntimeError("boom")),
-            patch.object(ta_endpoint, "get_task_queue", return_value=queue),
-        ):
-            self._client().post("/api/v1/tradingagents/tasks", json={"stock_code": "AAPL"})
-            self.assertIsNotNone(ta_endpoint._running_task_id)
-            with self.assertRaises(RuntimeError):
-                captured["run"]()
-        self.assertIsNone(ta_endpoint._running_task_id)
+        task = ta_tasks.submit_research(Boom(), "AAPL")
+        self._wait(lambda: not ta_tasks.list_research_tasks()["queue"])
+        self.assertEqual(self.queue.get_task(task.task_id).status.value, "failed")
+        ta_tasks.submit_research(Boom(), "AAPL")  # 失败后可以再提交
 
 
 class PolymarketReferenceTest(unittest.TestCase):
@@ -550,6 +670,7 @@ class PolymarketReferenceTest(unittest.TestCase):
             modules = _fake_tradingagents_modules(FakeGraph)
             with _clean_env(), patch.dict(sys.modules, modules), \
                     patch("src.services.tradingagents_proxy.install_social_proxy", return_value=None), \
+                    _skip_gpt_structured_output(), \
                     patch("src.services.tradingagents_polymarket.build_reference",
                           return_value=("## markets for Anthropic IPO", ["Fed decision", "Anthropic IPO"])):
                 result = TradingAgentsService(_config(litellm_model="deepseek/deepseek-chat")).analyze(

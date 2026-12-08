@@ -3,9 +3,11 @@
 
 三类指标：
 
-1. **评级结果**：评级后 5 / 20 个交易日的超额收益（alpha = 个股涨跌 − 基准涨跌，美股基准 SPY），
+1. **评级结果**：评级后 5 / 20 / 60 个交易日的超额收益（alpha = 个股涨跌 − 基准涨跌，美股基准 SPY），
    命中规则 Buy/Overweight alpha>0、Sell/Underweight alpha<0、Hold |alpha|≤2%。
    复用 TradingAgents 记忆复盘的 ``fetch_returns``，窗口未走完就留待下次。
+   另记一份相对板块 ETF（XLK/XLC/…）的 alpha，只做参考，不参与命中判定；
+   同日的动量、分析师共识基线见 ``tradingagents_baselines``，汇总成网页成绩单（``scorecard``）。
 2. **数据误读**：对报告逐句做确定性规则检查（短历史引用 200 日线、与真实值不符的营收/CPI 同比、
    引用其他股票的复盘结果、把触及型预测盘口读成收盘预测），命中句子写进分数说明。
 3. **报告质量**：LLM（``TRADINGAGENTS_EVAL_JUDGE_MODEL``，未设时用 DSA 的 ``LITELLM_MODEL``）按 4 个维度给
@@ -17,7 +19,7 @@
 每个分数的终值只写一次（Langfuse 只在同 id、同名、同一天时覆盖），状态记在
 ``data/tradingagents/eval/state.json``。
 
-用法（服务器上）：``sudo ./scripts/tradingagents_eval.sh run|summary|review-sheet|import-review <csv>``。
+用法（服务器上）：``sudo ./scripts/tradingagents_eval.sh run|summary|scorecard|review-sheet|import-review <csv>``。
 """
 
 from __future__ import annotations
@@ -35,6 +37,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
+from src.services.tradingagents_baselines import BASELINE_NAMES, BASELINES_VERSION
+
 logger = logging.getLogger(__name__)
 
 EVAL_ENABLED_ENV = "TRADINGAGENTS_EVAL_ENABLED"
@@ -45,10 +49,20 @@ JUDGE_API_KEY_ENV = "TRADINGAGENTS_EVAL_JUDGE_API_KEY"
 JUDGE_BASE_URL_ENV = "TRADINGAGENTS_EVAL_JUDGE_BASE_URL"
 # 评审网关在境外、机房直连不通时走的代理（如 http://host.docker.internal:8118）；只作用于评审调用
 JUDGE_PROXY_ENV = "TRADINGAGENTS_EVAL_JUDGE_PROXY"
-HORIZONS = (5, 20)
+HORIZONS = (5, 20, 60)
 HOLD_BAND = 0.02
 BULLISH = {"buy", "overweight"}
 BEARISH = {"sell", "underweight"}
+# FMP profile 的 sector → SPDR 板块 ETF
+SECTOR_ETFS = {
+    "technology": "XLK", "communication services": "XLC", "consumer cyclical": "XLY",
+    "consumer defensive": "XLP", "energy": "XLE", "financial services": "XLF", "healthcare": "XLV",
+    "industrials": "XLI", "basic materials": "XLB", "real estate": "XLRE", "utilities": "XLU",
+}
+REPORT_SOURCES = ("manual", "pool")
+# 成绩单：样本少于这个数时提示仅供参考；某个评级占比超过这个值时提示评级偏斜
+SCORECARD_MIN_SAMPLES = 30
+SCORECARD_SKEW_SHARE = 0.6
 LABELS = ("good", "acceptable", "poor")
 DIMENSIONS = ("evidence_grounding", "consistency", "actionability", "balance")
 JUDGE_VERSION = "report-quality-v2"
@@ -60,6 +74,11 @@ RULES_SCORE_SEED = "rules-v1"
 RULES = ("misread_short_history_ma", "misread_yoy", "misread_cross_ticker", "misread_touch_market")
 # 评审表来源：human 人工；claude 为 Claude 代评的参考标签（分数名后缀区分，不冒充人工）
 REVIEW_SOURCES = ("human", "claude")
+# 数据审计写进 Langfuse 的计数（audit_<status>_count）
+AUDIT_SCORED = ("mismatch", "unsupported")
+# Rank IC 至少需要的样本数；基线方向换成数值：多 1、中性 0、空 −1
+RANK_IC_MIN_SAMPLES = 5
+DIRECTION_SCORE = {"bullish": 1, "neutral": 0, "bearish": -1}
 REVIEW_COLUMNS = ("report_id", "ticker", "trade_date", "rating", "report_url", *DIMENSIONS, "overall", "note")
 
 _lock = threading.Lock()
@@ -93,6 +112,8 @@ class Report:
     trade_date: str
     rating: Optional[str]
     path: Path
+    # manual：页面/命令行手动发起；pool：固定观察池每周自动研究（0_reference/source.json）
+    source: str = "manual"
 
     def read(self, relative: str) -> str:
         try:
@@ -119,8 +140,16 @@ def list_reports(root: Optional[Path] = None) -> List[Report]:
         trade_date = date_match.group(1) if date_match else datetime.strptime(
             match.group("stamp")[:8], "%Y%m%d").strftime("%Y-%m-%d")
         reports.append(Report(path.name, match.group("ticker").upper(), trade_date,
-                              _parse_rating(path / "5_portfolio" / "decision.md"), path))
+                              _parse_rating(path / "5_portfolio" / "decision.md"), path, _report_source(path)))
     return reports
+
+
+def _report_source(path: Path) -> str:
+    try:
+        source = json.loads((path / "0_reference" / "source.json").read_text(encoding="utf-8")).get("source")
+    except (OSError, ValueError, AttributeError):
+        return "manual"
+    return source if source in REPORT_SOURCES else "manual"
 
 
 # ---------------------------------------------------------------------------
@@ -151,6 +180,27 @@ def compute_outcomes(report: Report, fetch_returns: Callable, benchmark: str,
         results[str(days)] = {"raw": raw, "alpha": alpha, "resolved": resolved, "benchmark": benchmark,
                               "hit": rating_hit(report.rating or "", alpha)}
     return results
+
+
+def sector_etf(profile: Dict[str, Any]) -> Optional[str]:
+    """个股所属板块的 SPDR ETF；ETF/基金本身或没有板块时为 None。"""
+    if not profile or profile.get("quoteType") in ("ETF", "MUTUALFUND"):
+        return None
+    return SECTOR_ETFS.get(str(profile.get("sector") or "").strip().lower())
+
+
+def add_sector_alpha(report: Report, fetch_returns: Callable, sector_benchmark: Optional[str],
+                     outcomes: Dict[str, Dict[str, Any]]) -> None:
+    """给已定下来的窗口补上相对板块 ETF 的 alpha（只做参考，不改命中判定）；每个窗口只算一次。"""
+    for days, result in outcomes.items():
+        if "sector_benchmark" in result:
+            continue
+        if sector_benchmark is None:
+            result.update(sector_benchmark=None, alpha_sector=None)
+            continue
+        _raw, alpha, _held, _resolved = fetch_returns(report.ticker, report.trade_date, int(days), sector_benchmark)
+        if alpha is not None:  # ETF 行情还没到窗口末尾就下次再补
+            result.update(sector_benchmark=sector_benchmark, alpha_sector=alpha)
 
 
 # ---------------------------------------------------------------------------
@@ -738,6 +788,10 @@ class EvalContext:
     judge: Optional[Callable[[Report, str], Optional[Dict[str, Any]]]] = None
     known_tickers: List[str] = field(default_factory=list)
     judge_version: str = JUDGE_VERSION
+    # 个股 → 板块 ETF；None 表示不算板块 alpha
+    sector_benchmark_for: Optional[Callable[[str], Optional[str]]] = None
+    # (ticker, trade_date) → tradingagents_baselines.compute_baselines 的结果
+    baselines: Optional[Callable[[str, str], Dict[str, Any]]] = None
 
 
 def _load_state() -> Dict[str, Any]:
@@ -764,6 +818,19 @@ def evaluate_report(report: Report, state: Dict[str, Any], ctx: EvalContext, sin
             outcomes.update(compute_outcomes(report, ctx.fetch_returns, ctx.benchmark_for(report.ticker), outcomes))
         except Exception as exc:  # 行情取不到就下次再算
             logger.info("[TradingAgents/eval] outcome pending for %s: %s", report.report_id, exc)
+    if ctx.sector_benchmark_for is not None and any("sector_benchmark" not in r for r in outcomes.values()):
+        try:
+            add_sector_alpha(report, ctx.fetch_returns, ctx.sector_benchmark_for(report.ticker), outcomes)
+        except Exception as exc:
+            logger.info("[TradingAgents/eval] sector alpha pending for %s: %s", report.report_id, exc)
+
+    # 同日基线（动量 / 分析师共识），只算一次
+    if ctx.baselines is not None and (state.get("baselines") or {}).get("version") != BASELINES_VERSION:
+        try:
+            state["baselines"] = ctx.baselines(report.ticker, report.trade_date)
+        except Exception as exc:
+            logger.info("[TradingAgents/eval] baselines pending for %s: %s", report.report_id, exc)
+
     for days, result in outcomes.items():
         comment = (f"rating {report.rating}; raw {result['raw'] * 100:+.2f}%, alpha vs {result['benchmark']} "
                    f"{result['alpha'] * 100:+.2f}% through {result['resolved']}")
@@ -789,6 +856,18 @@ def evaluate_report(report: Report, state: Dict[str, Any], ctx: EvalContext, sin
     for name, found in rules.items():
         sink.score(report, state, name, len(found), "NUMERIC",
                    f"[{RULES_VERSION}] " + " | ".join(s[:180] for s in found[:3]), RULES_VERSION, RULES_SCORE_SEED)
+
+    # 研究时的数据审计（tradingagents_audit）：每个审计版本只写一次
+    from src.services.tradingagents_audit import read_audit
+
+    audit = read_audit(report.path)
+    if audit:
+        version = str(audit.get("version") or "")
+        for status in AUDIT_SCORED:
+            value = audit["counts"].get(status)
+            if isinstance(value, int):
+                sink.score(report, state, f"audit_{status}_count", value, "NUMERIC",
+                           f"[{version}] {audit.get('summary') or ''}", version)
 
     # LLM 评审（前置规则命中和真实数据，模型自己核对不了这些）
     if ctx.judge is not None and (state.get("judge") or {}).get("version") != ctx.judge_version:
@@ -823,11 +902,28 @@ def build_context(config: Any, with_judge: bool) -> EvalContext:
     from src.services.tradingagents_service import build_tradingagents_config, resolve_data_source
 
     ta_config = build_tradingagents_config(config, build_default_config)
+    sector_benchmark_for: Optional[Callable[[str], Optional[str]]] = None
+    baselines: Optional[Callable[[str, str], Dict[str, Any]]] = None
     if resolve_data_source(config) == "fmp":
-        from src.services.tradingagents_fmp import apply_fmp_config, install_fmp_vendor, resolve_fmp_api_key
+        from src.services.tradingagents_baselines import build_baselines_fn
+        from src.services.tradingagents_fmp import (
+            apply_fmp_config,
+            get_company_profile,
+            install_fmp_vendor,
+            resolve_fmp_api_key,
+        )
 
         install_fmp_vendor(resolve_fmp_api_key(config))
         apply_fmp_config(ta_config)
+        sector_cache: Dict[str, Optional[str]] = {}
+
+        def cached_sector_etf(ticker: str) -> Optional[str]:
+            if ticker not in sector_cache:
+                sector_cache[ticker] = sector_etf(get_company_profile(ticker))
+            return sector_cache[ticker]
+
+        sector_benchmark_for = cached_sector_etf
+        baselines = build_baselines_fn()
     install_quality_patches()
     set_config(ta_config)
 
@@ -864,6 +960,7 @@ def build_context(config: Any, with_judge: bool) -> EvalContext:
         revenue_yoy=revenue_yoy, cpi_yoy=cpi_yoy,
         judge=judge if with_judge else None, known_tickers=load_known_tickers(),
         judge_version=judge_version(),
+        sector_benchmark_for=sector_benchmark_for, baselines=baselines,
     )
 
 
@@ -891,13 +988,200 @@ def run_evaluation(config: Any, *, with_judge: Optional[bool] = None,
     return summarize(reports, state)
 
 
-def summarize(reports: List[Report], state: Dict[str, Any]) -> Dict[str, Any]:
-    """按评级分组的命中率 / 平均 alpha（同股同日多次研究只取最新一份）、误读分布、评审一致率。"""
+def _latest_per_ticker_date(reports: Iterable[Report]) -> Dict[Tuple[str, str], Report]:
+    """同股同日多次研究只取最新一份。"""
     latest: Dict[Tuple[str, str], Report] = {}
     for report in reports:
         key = (report.ticker, report.trade_date)
         if key not in latest or report.report_id > latest[key].report_id:
             latest[key] = report
+    return latest
+
+
+def rating_direction(rating: Optional[str]) -> Optional[str]:
+    key = (rating or "").strip().lower()
+    if key in BULLISH:
+        return "bullish"
+    if key in BEARISH:
+        return "bearish"
+    return "hold" if key == "hold" else None
+
+
+def _pct(value: Optional[float], digits: int = 2) -> Optional[float]:
+    return None if value is None else round(value * 100, digits)
+
+
+def _mean(values: List[float]) -> Optional[float]:
+    return sum(values) / len(values) if values else None
+
+
+def _spread(bull: List[float], bear: List[float]) -> Optional[Dict[str, Any]]:
+    """看多样本平均 alpha − 看空样本平均 alpha（百分点），附标准误；任一边没有样本时为 None。"""
+    if not bull or not bear:
+        return None
+
+    def variance(xs: List[float]) -> Optional[float]:
+        if len(xs) < 2:
+            return None
+        m = sum(xs) / len(xs)
+        return sum((x - m) ** 2 for x in xs) / (len(xs) - 1)
+
+    var_bull, var_bear = variance(bull), variance(bear)
+    se = None
+    if var_bull is not None and var_bear is not None:
+        se = (var_bull / len(bull) + var_bear / len(bear)) ** 0.5
+    return {
+        "bull_n": len(bull), "bear_n": len(bear),
+        "bull_avg_alpha_pct": _pct(_mean(bull)), "bear_avg_alpha_pct": _pct(_mean(bear)),
+        "spread_pct": _pct(_mean(bull) - _mean(bear)), "se_pct": _pct(se),
+    }
+
+
+def _ranks(values: List[float]) -> List[float]:
+    """1 起的秩，并列取平均秩。"""
+    order = sorted(range(len(values)), key=lambda i: values[i])
+    ranks = [0.0] * len(values)
+    start = 0
+    while start < len(order):
+        end = start
+        while end + 1 < len(order) and values[order[end + 1]] == values[order[start]]:
+            end += 1
+        for i in order[start:end + 1]:
+            ranks[i] = (start + end) / 2 + 1
+        start = end + 1
+    return ranks
+
+
+def _rank_ic(pairs: List[Tuple[float, float]]) -> Optional[Dict[str, Any]]:
+    """信号与 alpha 的 Spearman 秩相关及近似 t 值；样本不足或任一边全相同时为 None。"""
+    n = len(pairs)
+    if n < RANK_IC_MIN_SAMPLES:
+        return None
+    xs, ys = _ranks([p[0] for p in pairs]), _ranks([p[1] for p in pairs])
+    mx, my = sum(xs) / n, sum(ys) / n
+    sxx = sum((x - mx) ** 2 for x in xs)
+    syy = sum((y - my) ** 2 for y in ys)
+    if sxx == 0 or syy == 0:
+        return None
+    ic = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / (sxx * syy) ** 0.5
+    t = ic * ((n - 2) / (1 - ic ** 2)) ** 0.5 if abs(ic) < 1 else None
+    return {"ic": round(ic, 3), "n": n, "t": None if t is None else round(t, 2)}
+
+
+_RATING_ORDER = ("buy", "overweight", "hold", "underweight", "sell")
+
+
+def _rating_order(rating: str) -> int:
+    key = (rating or "").lower()
+    return _RATING_ORDER.index(key) if key in _RATING_ORDER else len(_RATING_ORDER)
+
+
+def scorecard(reports: List[Report], state: Dict[str, Any], source: str = "all") -> Dict[str, Any]:
+    """网页成绩单：评级分布、各窗口按评级的 alpha、看多−看空差，以及同批样本上基线的同一指标。
+
+    同股同日只取最新一份；``source`` 为 all / manual / pool。同一只股票隔周重复研究时，
+    20/60 日窗口互相重叠，样本并不独立，所以同时给出 ``unique_tickers``。
+    评级、窗口等数据值不作字典键（网页会把键转成驼峰，"5d" 会变成 "5D"），都放在列表里。
+    """
+    latest = [r for r in _latest_per_ticker_date(reports).values() if source == "all" or r.source == source]
+    entries = [(r, state.get(r.report_id) or {}) for r in latest]
+
+    distribution: Dict[str, int] = {}
+    for report, _ in entries:
+        distribution[report.rating or "unknown"] = distribution.get(report.rating or "unknown", 0) + 1
+    rated = sum(n for rating, n in distribution.items() if rating != "unknown")
+    skew = None
+    if rated:
+        top, count = max(((k, v) for k, v in distribution.items() if k != "unknown"), key=lambda kv: kv[1])
+        if count / rated > SCORECARD_SKEW_SHARE:
+            skew = {"rating": top, "share": round(count / rated, 3)}
+
+    def baseline_direction(entry: Dict[str, Any], name: str) -> Optional[str]:
+        signal = (entry.get("baselines") or {}).get(name)
+        return signal.get("direction") if isinstance(signal, dict) else None
+
+    horizons: List[Dict[str, Any]] = []
+    for days in HORIZONS:
+        key = str(days)
+        resolved = [(r, e, e["outcomes"][key]) for r, e in entries if key in (e.get("outcomes") or {})]
+        by_rating: Dict[str, Dict[str, Any]] = {}
+        for report, _, outcome in resolved:
+            bucket = by_rating.setdefault(report.rating or "unknown", {"alphas": [], "hits": 0, "sector": []})
+            bucket["alphas"].append(outcome["alpha"])
+            bucket["hits"] += 1 if outcome.get("hit") else 0
+            if outcome.get("alpha_sector") is not None:
+                bucket["sector"].append(outcome["alpha_sector"])
+        rating_rows = [
+            {
+                "rating": rating, "n": len(b["alphas"]), "hit_rate": round(b["hits"] / len(b["alphas"]), 3),
+                "avg_alpha_pct": _pct(_mean(b["alphas"])),
+                "sector_n": len(b["sector"]), "avg_alpha_sector_pct": _pct(_mean(b["sector"])),
+            }
+            for rating, b in sorted(by_rating.items(), key=lambda kv: _rating_order(kv[0]))
+        ]
+        ta_samples = [(rating_direction(r.rating), o["alpha"]) for r, _, o in resolved]
+        ta_scored = [(RATING_SCALE[(r.rating or "").lower()], o["alpha"]) for r, _, o in resolved
+                     if (r.rating or "").lower() in RATING_SCALE]
+        baselines: Dict[str, Any] = {}
+        for name in BASELINE_NAMES:
+            pairs = [(baseline_direction(e, name), rating_direction(r.rating), o["alpha"]) for r, e, o in resolved]
+            directional = [(b, t) for b, t, _ in pairs if b in ("bullish", "bearish") and t in ("bullish", "bearish")]
+            baselines[name] = {
+                "covered": sum(1 for b, _, _ in pairs if b is not None),
+                "spread": _spread([a for b, _, a in pairs if b == "bullish"], [a for b, _, a in pairs if b == "bearish"]),
+                "agreement": round(sum(1 for b, t in directional if b == t) / len(directional), 3)
+                if directional else None,
+                "agreement_n": len(directional),
+                "rank_ic": _rank_ic([(DIRECTION_SCORE[b], a) for b, _, a in pairs if b in DIRECTION_SCORE]),
+            }
+        horizons.append({
+            "days": days,
+            "n": len(resolved),
+            "unique_tickers": len({r.ticker for r, _, _ in resolved}),
+            "low_sample": len(resolved) < SCORECARD_MIN_SAMPLES,
+            "by_rating": rating_rows,
+            "spread": _spread([a for d, a in ta_samples if d == "bullish"], [a for d, a in ta_samples if d == "bearish"]),
+            # 5 档评级（Buy 2 … Sell −2）与 alpha 的秩相关：评级越高、之后越跑赢时为正
+            "rank_ic": _rank_ic(ta_scored),
+            "baselines": baselines,
+        })
+
+    rows = []
+    for report, entry in sorted(entries, key=lambda pair: (pair[0].trade_date, pair[0].report_id), reverse=True):
+        outcomes = entry.get("outcomes") or {}
+        rows.append({
+            "report_id": report.report_id, "ticker": report.ticker, "trade_date": report.trade_date,
+            "rating": report.rating, "source": report.source,
+            "windows": [{"days": d, "alpha_pct": _pct(outcomes[str(d)]["alpha"]),
+                         "alpha_sector_pct": _pct(outcomes[str(d)].get("alpha_sector"))}
+                        for d in HORIZONS if str(d) in outcomes],
+            "sector_benchmark": next((o.get("sector_benchmark") for o in outcomes.values()
+                                      if o.get("sector_benchmark")), None),
+            "baselines": {name: baseline_direction(entry, name) for name in BASELINE_NAMES},
+        })
+
+    return {
+        "source": source,
+        "samples": len(entries),
+        "unique_tickers": len({r.ticker for r, _ in entries}),
+        "sources": {name: sum(1 for r, _ in entries if r.source == name) for name in REPORT_SOURCES},
+        "rating_distribution": [{"rating": rating, "count": count}
+                                for rating, count in sorted(distribution.items(), key=lambda kv: _rating_order(kv[0]))],
+        "rating_skew": skew,
+        "min_samples": SCORECARD_MIN_SAMPLES,
+        "horizons": horizons,
+        "reports": rows,
+    }
+
+
+def load_scorecard(source: str = "all") -> Dict[str, Any]:
+    """只读当前评估状态出成绩单，不触发重算（重算由每 6 小时一次的评估循环负责）。"""
+    return scorecard(list_reports(), _load_state(), source)
+
+
+def summarize(reports: List[Report], state: Dict[str, Any]) -> Dict[str, Any]:
+    """按评级分组的命中率 / 平均 alpha（同股同日多次研究只取最新一份）、误读分布、评审一致率。"""
+    latest = _latest_per_ticker_date(reports)
     outcome_stats: Dict[str, Dict[str, Dict[str, float]]] = {}
     for report in latest.values():
         for days, result in (state.get(report.report_id) or {}).get("outcomes", {}).items():
@@ -916,10 +1200,16 @@ def summarize(reports: List[Report], state: Dict[str, Any]) -> Dict[str, Any]:
     judge = {r.report_id: state[r.report_id]["judge"] for r in reports if (state.get(r.report_id) or {}).get("judge")}
     references = {source: {r.report_id: state[r.report_id][source] for r in reports
                            if (state.get(r.report_id) or {}).get(source)} for source in REVIEW_SOURCES}
+    from src.services.tradingagents_audit import read_audit
+
+    audits = [a["counts"] for a in (read_audit(r.path) for r in reports) if a]
+    audit = {"reports": len(audits),
+             **{key: sum(int(c.get(key) or 0) for c in audits) for key in ("checked", "verified", *AUDIT_SCORED)}}
     return {
         "reports": len(reports), "unique_ticker_dates": len(latest),
         "outcomes": outcome_stats,
         "misread_sentences": misread, "reports_with_misread": reports_with_misread,
+        "audit": audit,
         "judge_labels": {k: sum(1 for j in judge.values() if j["overall"]["label"] == k) for k in LABELS},
         "judge_version": sorted({j.get("version", "") for j in judge.values()}),
         "agreement": {source: agreement(judge, labels) for source, labels in references.items() if labels} or None,
@@ -969,6 +1259,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     run.add_argument("--report", action="append", help="only this report id (repeatable)")
     run.add_argument("--no-judge", action="store_true", help="skip the LLM review")
     sub.add_parser("summary", help="print hit rates, misread counts and judge agreement")
+    card = sub.add_parser("scorecard", help="print the web scorecard (spreads, baselines, per-report alpha)")
+    card.add_argument("--source", choices=("all", *REPORT_SOURCES), default="all")
     sheet = sub.add_parser("review-sheet", help="export the human review sheet (CSV)")
     sheet.add_argument("--out", default=None)
     imp = sub.add_parser("import-review", help="import a filled review sheet")
@@ -983,6 +1275,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         result = run_evaluation(config, with_judge=False if args.no_judge else None, report_ids=args.report)
     elif args.command == "summary":
         result = summarize(list_reports(), _load_state())
+    elif args.command == "scorecard":
+        result = scorecard(list_reports(), _load_state(), args.source)
     elif args.command == "review-sheet":
         out = Path(args.out) if args.out else eval_root() / "review_sheet.csv"
         state = _load_state()

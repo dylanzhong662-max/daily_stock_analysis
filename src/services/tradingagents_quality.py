@@ -12,7 +12,7 @@ TradingAgents 把工具输出原样交给 LLM，几类输出容易被误读，�
 - FRED 只给“窗口首尾变化”，模型会把 11 个月的变化当同比。补丁对月度/季度序列补上
   真实同比与最近一期变化。
 - 反思记忆默认注入其他股票的复盘教训，组合经理会拿别的股票的结果给本股定仓位。
-  补丁只保留本股自己的历史。
+  补丁只保留本股自己的历史，且只给最近 2 条（避免锚定在自己反复给出的旧结论上）。
 
 补丁是进程级、幂等的，不修改 TradingAgents 包；只在 TradingAgents 已安装时调用。
 """
@@ -397,11 +397,15 @@ def _wrap_fred(original: Callable) -> Callable:
 # 反思记忆：只用本股历史
 # ---------------------------------------------------------------------------
 
+PAST_SAME_TICKER = 2
+
+
 def _wrap_past_context(original: Callable) -> Callable:
     @functools.wraps(original)
     def wrapper(self, ticker, n_same=5, n_cross=3, as_of=None):
-        # 跨股票教训会被当作本股证据引用（如用 SKHY 的复盘结果给 GOOGL 定仓位）
-        return original(self, ticker, n_same=n_same, n_cross=0, as_of=as_of)
+        # 跨股票教训会被当作本股证据引用（如用 SKHY 的复盘结果给 GOOGL 定仓位）；
+        # 本股只给最近 2 条：同一只股票频繁重复研究时，5 条完整旧决策会把组合经理锚定在自己的旧结论上
+        return original(self, ticker, n_same=min(n_same, PAST_SAME_TICKER), n_cross=0, as_of=as_of)
 
     return _mark(wrapper)
 

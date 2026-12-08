@@ -1,12 +1,13 @@
 import type React from 'react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { BrainCircuit, ExternalLink, History, Loader2, RefreshCw } from 'lucide-react';
-import { createParsedApiError, getParsedApiError, type ParsedApiError } from '../api/error';
+import { getParsedApiError, type ParsedApiError } from '../api/error';
 import {
   TRADINGAGENTS_ANALYSTS,
-  getBusyTaskId,
+  getDuplicateTaskId,
   tradingAgentsApi,
   type TradingAgentsAnalyst,
+  type TradingAgentsQueue,
   type TradingAgentsReportDetail,
   type TradingAgentsReportSummary,
   type TradingAgentsStatus,
@@ -26,6 +27,9 @@ import {
   Select,
 } from '../components/common';
 import { ReportMarkdownBody } from '../components/report/ReportMarkdownBody';
+import { ResearchQueueCard } from '../components/tradingagents/ResearchQueueCard';
+import { TradingAgentsScorecard } from '../components/tradingagents/TradingAgentsScorecard';
+import { ratingVariant } from '../components/tradingagents/rating';
 
 const POLL_INTERVAL_MS = 3000;
 
@@ -36,35 +40,12 @@ const ANALYST_LABELS: Record<TradingAgentsAnalyst, string> = {
   fundamentals: '基本面',
 };
 
-type BadgeVariant = 'success' | 'danger' | 'default' | 'warning';
-
-function ratingVariant(rating?: string | null): BadgeVariant {
-  switch ((rating || '').toLowerCase()) {
-    case 'buy':
-    case 'overweight':
-      return 'success';
-    case 'underweight':
-    case 'sell':
-      return 'danger';
-    case 'hold':
-      return 'default';
-    default:
-      return 'warning';
-  }
-}
-
 function formatTime(value?: string | null): string {
   if (!value) {
     return '';
   }
   const date = new Date(value);
   return Number.isNaN(date.getTime()) ? value : date.toLocaleString('zh-CN', { hour12: false });
-}
-
-function formatElapsed(seconds: number): string {
-  const m = Math.floor(seconds / 60);
-  const s = seconds % 60;
-  return m > 0 ? `${m} 分 ${s} 秒` : `${s} 秒`;
 }
 
 const TradingAgentsPage: React.FC = () => {
@@ -77,20 +58,20 @@ const TradingAgentsPage: React.FC = () => {
   const [analysts, setAnalysts] = useState<TradingAgentsAnalyst[]>(['market', 'news', 'fundamentals']);
   const [deepModel, setDeepModel] = useState('');
 
-  const [activeTaskId, setActiveTaskId] = useState<string | null>(null);
-  const [taskMessage, setTaskMessage] = useState('');
-  const [startedAt, setStartedAt] = useState<number | null>(null);
-  const [elapsed, setElapsed] = useState(0);
+  const [queue, setQueue] = useState<TradingAgentsQueue>({ queue: [], recent: [], maxQueued: 10 });
+  const [cancelling, setCancelling] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<ParsedApiError | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [scorecardKey, setScorecardKey] = useState(0);
+  const seenFinished = useRef<Set<string> | null>(null);
 
   const [reports, setReports] = useState<TradingAgentsReportSummary[]>([]);
   const [reportsLoading, setReportsLoading] = useState(false);
   const [report, setReport] = useState<TradingAgentsReportDetail | null>(null);
   const [reportLoading, setReportLoading] = useState(false);
 
-  const running = activeTaskId !== null;
+  const busy = queue.queue.length > 0;
   const ready = Boolean(status?.enabled && status?.available);
 
   const loadReports = useCallback(async () => {
@@ -116,14 +97,12 @@ const TradingAgentsPage: React.FC = () => {
     }
   }, []);
 
-  const attachTask = useCallback((taskId: string, message: string) => {
-    setActiveTaskId(taskId);
-    setTaskMessage(message);
-    setStartedAt(Date.now());
-    setElapsed(0);
-  }, []);
+  const reportOpen = useRef(false);
+  useEffect(() => {
+    reportOpen.current = report !== null;
+  }, [report]);
 
-  // 初始化：状态、历史报告、恢复正在运行的任务
+  // 初始化：状态、历史报告
   useEffect(() => {
     let active = true;
     (async () => {
@@ -135,10 +114,6 @@ const TradingAgentsPage: React.FC = () => {
           setAnalysts(nextStatus.analysts.filter((a) => TRADINGAGENTS_ANALYSTS.includes(a)));
         }
         setDeepModel(nextStatus.deepModelDefault ?? nextStatus.deepModelOptions?.[0]?.id ?? '');
-        const runningId = await tradingAgentsApi.getRunningTaskId();
-        if (active && runningId) {
-          attachTask(runningId, '已有研究任务在运行，正在等待结果');
-        }
       } catch (err) {
         if (active) setStatusError(getParsedApiError(err));
       }
@@ -147,69 +122,52 @@ const TradingAgentsPage: React.FC = () => {
     return () => {
       active = false;
     };
-  }, [attachTask, loadReports]);
+  }, [loadReports]);
 
-  // 计时
-  useEffect(() => {
-    if (!running || startedAt === null) return undefined;
-    const timer = window.setInterval(() => setElapsed(Math.floor((Date.now() - startedAt) / 1000)), 1000);
-    return () => window.clearInterval(timer);
-  }, [running, startedAt]);
+  // 轮询研究队列：有新完成的任务时刷新历史与成绩单；没在看报告时自动打开刚完成的那份
+  const loadQueue = useCallback(async () => {
+    const next = await tradingAgentsApi.listTasks();
+    setQueue(next);
+    // 只记已结束的任务：刚结束的任务可能先以 processing 出现在 recent 里，下一轮才变成 completed
+    const settled = next.recent.filter((t) => ['completed', 'failed', 'cancelled'].includes(t.status));
+    if (seenFinished.current === null) {
+      seenFinished.current = new Set(settled.map((t) => t.taskId));
+      return;
+    }
+    const fresh = settled.filter((t) => t.status === 'completed' && !seenFinished.current?.has(t.taskId));
+    settled.forEach((t) => seenFinished.current?.add(t.taskId));
+    if (fresh.length) {
+      setNotice(fresh.map((t) => `${t.stockCode} 研究完成：${t.rating ?? '—'}`).join('；'));
+      setScorecardKey((k) => k + 1);
+      await loadReports();
+      const latest = fresh[0];
+      if (!reportOpen.current && latest.reportId) {
+        await openReport(latest.reportId);
+      }
+    }
+  }, [loadReports, openReport]);
 
-  // 轮询任务状态
   useEffect(() => {
-    if (!activeTaskId) return undefined;
-    const pollingTaskId = activeTaskId;
     let active = true;
     let timer: ReturnType<typeof window.setTimeout> | undefined;
-
-    const finish = () => {
-      setActiveTaskId(null);
-      setStartedAt(null);
-    };
-
     const poll = async () => {
       try {
-        const task = await tradingAgentsApi.getTask(pollingTaskId);
-        if (!active) return;
-        if (task.message) setTaskMessage(task.message);
-        if (task.status === 'completed') {
-          finish();
-          setNotice(`${task.result?.ticker ?? ''} 研究完成：${task.result?.rating ?? ''}（${task.result?.operationAdvice ?? ''}）`);
-          await loadReports();
-          if (task.result?.reportId) {
-            await openReport(task.result.reportId);
-          }
-          return;
-        }
-        if (task.status === 'failed' || task.status === 'cancelled') {
-          finish();
-          setError(createParsedApiError({ title: '研究失败', message: task.error || task.message || '任务失败' }));
-          return;
-        }
-      } catch (err) {
-        if (!active) return;
-        const parsed = getParsedApiError(err);
-        if (parsed.status === 404) {
-          // 服务重启等原因任务已丢失
-          finish();
-          setError(parsed);
-          return;
-        }
+        await loadQueue();
+      } catch {
+        // 轮询失败下次再试
       }
       if (active) timer = window.setTimeout(poll, POLL_INTERVAL_MS);
     };
-
     void poll();
     return () => {
       active = false;
       if (timer) window.clearTimeout(timer);
     };
-  }, [activeTaskId, loadReports, openReport]);
+  }, [loadQueue]);
 
   const canSubmit = useMemo(
-    () => ready && !running && !submitting && stockCode.trim().length > 0 && analysts.length > 0,
-    [ready, running, submitting, stockCode, analysts],
+    () => ready && !submitting && stockCode.trim().length > 0 && analysts.length > 0,
+    [ready, submitting, stockCode, analysts],
   );
 
   const toggleAnalyst = (analyst: TradingAgentsAnalyst, checked: boolean) => {
@@ -237,16 +195,27 @@ const TradingAgentsPage: React.FC = () => {
         useDefaultPolymarket,
         deepModel: deepModel || undefined,
       });
-      attachTask(accepted.taskId, accepted.message);
+      setNotice(accepted.message);
+      setStockCode('');
+      await loadQueue();
     } catch (err) {
-      const busyId = getBusyTaskId(err);
-      if (busyId) {
-        attachTask(busyId, '已有研究任务在运行，正在等待它完成');
-      } else {
-        setError(getParsedApiError(err));
-      }
+      const duplicateId = getDuplicateTaskId(err);
+      setError(getParsedApiError(err));
+      if (duplicateId) await loadQueue();
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleCancel = async (taskId: string) => {
+    setCancelling(taskId);
+    try {
+      await tradingAgentsApi.cancelTask(taskId);
+      await loadQueue();
+    } catch (err) {
+      setError(getParsedApiError(err));
+    } finally {
+      setCancelling(null);
     }
   };
 
@@ -276,11 +245,11 @@ const TradingAgentsPage: React.FC = () => {
               <div className="grid gap-4 sm:grid-cols-2">
                 <Input
                   label="股票代码"
-                  placeholder="如 AAPL、NVDA"
-                  hint="当前 FMP 套餐仅支持美股"
+                  placeholder="如 AAPL，或 AAPL,NVDA,MSFT"
+                  hint="可输入多个，用逗号分隔，依次排队研究；当前 FMP 套餐仅支持美股"
                   value={stockCode}
                   onChange={(e) => setStockCode(e.target.value)}
-                  disabled={running}
+                  disabled={submitting}
                 />
                 <Input
                   label="分析日期（可选）"
@@ -288,7 +257,7 @@ const TradingAgentsPage: React.FC = () => {
                   hint="留空为今天，不能晚于今天"
                   value={tradeDate}
                   onChange={(e) => setTradeDate(e.target.value)}
-                  disabled={running}
+                  disabled={submitting}
                 />
               </div>
               <div className="flex flex-col gap-2 rounded-xl border border-border/60 p-3">
@@ -296,7 +265,7 @@ const TradingAgentsPage: React.FC = () => {
                   label="自动加入 Polymarket 预测市场参考"
                   checked={useDefaultPolymarket}
                   onChange={(e) => setUseDefaultPolymarket(e.target.checked)}
-                  disabled={running}
+                  disabled={submitting}
                 />
                 {useDefaultPolymarket ? (
                   <div className="flex flex-wrap items-center gap-1.5">
@@ -314,7 +283,7 @@ const TradingAgentsPage: React.FC = () => {
                   hint="逗号分隔，最多 5 个，与上面的默认主题合并；预测市场隐含概率会作为所有分析角色的参考"
                   value={polymarketTopics}
                   onChange={(e) => setPolymarketTopics(e.target.value)}
-                  disabled={running}
+                  disabled={submitting}
                 />
               </div>
               {status?.deepModelOptions?.length ? (
@@ -323,7 +292,7 @@ const TradingAgentsPage: React.FC = () => {
                   value={deepModel}
                   onChange={setDeepModel}
                   options={status.deepModelOptions.map((o) => ({ value: o.id, label: o.label }))}
-                  disabled={running}
+                  disabled={submitting}
                 />
               ) : null}
               <div className="flex flex-wrap gap-x-6 gap-y-2">
@@ -333,31 +302,26 @@ const TradingAgentsPage: React.FC = () => {
                     label={ANALYST_LABELS[analyst]}
                     checked={analysts.includes(analyst)}
                     onChange={(e) => toggleAnalyst(analyst, e.target.checked)}
-                    disabled={running}
+                    disabled={submitting}
                   />
                 ))}
               </div>
               <div className="flex items-center gap-3">
                 <Button type="submit" variant="primary" disabled={!canSubmit} isLoading={submitting}>
                   <BrainCircuit className="h-4 w-4" />
-                  开始研究
+                  {busy ? '加入队列' : '开始研究'}
                 </Button>
-                <span className="text-xs text-secondary-text">每次约 5–10 分钟，同一时间只能运行一个研究任务</span>
+                <span className="text-xs text-secondary-text">每只约 7–10 分钟；研究进行中也可以继续添加，按顺序执行</span>
               </div>
             </form>
           </Card>
 
-          {running ? (
-            <Card padding="md">
-              <div className="flex items-center gap-3">
-                <Loader2 className="h-5 w-5 animate-spin text-cyan" />
-                <div className="min-w-0">
-                  <p className="text-sm font-medium text-foreground">{taskMessage || '研究进行中'}</p>
-                  <p className="text-xs text-secondary-text">已用时 {formatElapsed(elapsed)}，预计 5–10 分钟</p>
-                </div>
-              </div>
-            </Card>
-          ) : null}
+          <ResearchQueueCard
+            queue={queue}
+            cancelling={cancelling}
+            onCancel={(taskId) => void handleCancel(taskId)}
+            onOpenReport={(reportId) => void openReport(reportId)}
+          />
 
           {notice ? <InlineAlert variant="success" message={notice} /> : null}
           {error ? <ApiErrorAlert error={error} onDismiss={() => setError(null)} /> : null}
@@ -445,6 +409,10 @@ const TradingAgentsPage: React.FC = () => {
             </ul>
           )}
         </Card>
+      </div>
+
+      <div className="mt-6">
+        <TradingAgentsScorecard key={scorecardKey} />
       </div>
     </AppPage>
   );

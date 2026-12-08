@@ -88,6 +88,8 @@ _STATE_REPORT_KEYS = (
 
 # 报告目录结构（tradingagents/reporting.py::write_report_tree）
 REPORT_SECTIONS = (
+    # 数据审计不是 TradingAgents 的产物（见 tradingagents_audit），complete_report.html 里没有这一节
+    ("audit", "数据审计", "0_reference/audit.md"),
     ("polymarket", "Polymarket 预测市场参考", "0_reference/polymarket.md"),
     ("market", "技术面分析师", "1_analysts/market.md"),
     ("sentiment", "情绪分析师", "1_analysts/sentiment.md"),
@@ -240,6 +242,12 @@ def build_tradingagents_config(config: Config, build_default_config: Callable[[]
         ta_config["data_cache_dir"] = str(TRADINGAGENTS_DATA_DIR / "cache")
     if not _env_is_set("TRADINGAGENTS_MEMORY_LOG_PATH"):
         ta_config["memory_log_path"] = str(TRADINGAGENTS_DATA_DIR / "memory" / "trading_memory.md")
+
+    if not _env_is_set("TRADINGAGENTS_MAX_DEBATE_ROUNDS"):
+        # 2 轮配合 tradingagents_debate 的对称辩论：双方各一次开场、一次反驳
+        from src.services.tradingagents_debate import DEFAULT_DEBATE_ROUNDS
+
+        ta_config["max_debate_rounds"] = DEFAULT_DEBATE_ROUNDS
 
     if not _env_is_set("TRADINGAGENTS_OUTPUT_LANGUAGE"):
         language = normalize_report_language(getattr(config, "report_language", "zh"))
@@ -489,7 +497,9 @@ class TradingAgentsService:
         polymarket_topics: Optional[List[str]] = None,
         use_default_polymarket: bool = True,
         deep_model: Optional[str] = None,
+        source: Optional[str] = None,
     ) -> Dict[str, Any]:
+        """``source`` 标记研究来源（如固定观察池 ``pool``），写进 0_reference/source.json 供评估区分。"""
         self.ensure_ready()
         topics = _normalize_topics(polymarket_topics)
         graph_cls, build_default_config = _import_tradingagents()
@@ -511,6 +521,15 @@ class TradingAgentsService:
             install_quality_patches()
         except Exception as exc:  # TradingAgents 内部结构变化时降级为原始工具输出，研究照常进行
             logger.warning("[TradingAgents] data quality patches skipped: %s", exc)
+        from src.services.tradingagents_debate import install_debate_patches
+        from src.services.tradingagents_focus import PIPELINE_VERSION, install_focus_patches, set_reference_topics
+
+        # 多空对称辩论、下游只读分析师要点；须在建图之前安装，失败时按上游原流程研究
+        try:
+            install_focus_patches()
+            install_debate_patches(ta_config.get("max_debate_rounds") or 1)
+        except Exception as exc:
+            logger.warning("[TradingAgents] debate/focus patches skipped: %s", exc)
         from src.services.tradingagents_proxy import (
             disable_stocktwits_if_configured,
             install_gpt_structured_output,
@@ -544,6 +563,14 @@ class TradingAgentsService:
             ta_config.get("deep_think_llm"), ta_config.get("quick_think_llm"), ",".join(selected), data_source,
         )
         graph = graph_cls(selected_analysts=tuple(selected), config=ta_config)
+        from src.services.tradingagents_audit import ToolRecorder, attach_recorder, run_audit, write_tool_outputs
+
+        # 工具原始返回始终采集（写进 0_reference/tool_outputs.json），数据审计据此核对
+        recorder = ToolRecorder()
+        try:
+            attach_recorder(graph, recorder)
+        except Exception as exc:  # 采集失败只影响审计，研究照常进行
+            logger.warning("[TradingAgents] tool output recording skipped: %s", exc)
         from src.services.tradingagents_polymarket import build_reference
 
         try:
@@ -553,6 +580,8 @@ class TradingAgentsService:
             reference, used_topics = "", []
         if reference:
             _inject_context(graph, reference)
+        # 参考块已覆盖的主题，新闻分析师再查 Polymarket 时只给指引
+        set_reference_topics(used_topics if reference else [])
         extended = _extended_hours_note(ticker, run_date, data_source)
         if extended:
             logger.info("[TradingAgents] extended-hours move for %s injected", ticker)
@@ -565,6 +594,8 @@ class TradingAgentsService:
             "quick_think_llm": ta_config.get("quick_think_llm"),
             "data_source": data_source,
             "polymarket_topics": ",".join(used_topics),
+            "pipeline_version": PIPELINE_VERSION,
+            "max_debate_rounds": ta_config.get("max_debate_rounds"),
         }
         with research_trace(ticker=ticker, trade_date=run_date, analysts=selected, metadata=trace_meta) as trace:
             trace.attach(graph)
@@ -574,6 +605,8 @@ class TradingAgentsService:
             except Exception as exc:
                 trace.finish(error=exc)
                 raise
+            finally:
+                set_reference_topics([])
             trace.finish(rating=rating, report_id=report_md_path.parent.name)
             url = trace_url(trace)
             if url:
@@ -584,11 +617,20 @@ class TradingAgentsService:
                 ref_dir.mkdir(parents=True, exist_ok=True)
                 (ref_dir / "langfuse.json").write_text(
                     json.dumps({"trace_id": trace.trace_id, "trace_url": url}), encoding="utf-8")
-        for name, block in (("polymarket.md", reference), ("extended_hours.md", extended)):
+        source_note = json.dumps({"source": source}) if source else ""
+        pipeline_note = json.dumps({"version": PIPELINE_VERSION, "max_debate_rounds": ta_config.get("max_debate_rounds")})
+        for name, block in (("polymarket.md", reference), ("extended_hours.md", extended), ("source.json", source_note),
+                            ("pipeline.json", pipeline_note)):
             if block:
                 ref_dir = report_md_path.parent / "0_reference"
                 ref_dir.mkdir(parents=True, exist_ok=True)
                 (ref_dir / name).write_text(block, encoding="utf-8")
+        audit = None
+        try:
+            write_tool_outputs(report_md_path.parent, recorder.calls)
+            audit = run_audit(self.config, report_md_path.parent, recorder.calls, ticker=ticker, trade_date=run_date)
+        except Exception as exc:  # 审计只做标注，失败不影响研究结果
+            logger.warning("[TradingAgents] data audit skipped for %s: %s", ticker, exc)
         report_html_path = report_md_path.with_suffix(".html")
         del graph
         gc.collect()
@@ -609,6 +651,8 @@ class TradingAgentsService:
             "report_id": report_md_path.parent.name,
             "report_md_path": str(report_md_path),
             "report_html_path": str(report_html_path) if report_html_path.exists() else None,
+            # {checked, verified, mismatch, unsupported}；未启用或审计失败时为 None
+            "audit": audit,
         }
         for key in _STATE_REPORT_KEYS:
             value = state.get(key) if isinstance(state, dict) else None
@@ -659,6 +703,13 @@ def format_notification(result: Dict[str, Any], *, max_chars: int = 1500) -> str
         "",
         f"**评级**：{result.get('rating')}（{result.get('operation_advice')}）",
         f"**分析日期**：{result.get('trade_date')}",
+    ]
+    audit = result.get("audit")
+    if isinstance(audit, dict):
+        from src.services.tradingagents_audit import summary_line
+
+        lines.append(f"**数据审计**：{'⚠️ ' if audit.get('mismatch') else ''}{summary_line(audit)}")
+    lines += [
         "",
         decision,
         "",

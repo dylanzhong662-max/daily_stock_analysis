@@ -478,12 +478,15 @@ class AnalysisTaskQueue:
         task_id: Optional[str] = None,
         trace_id: Optional[str] = None,
         region: Optional[str] = None,
+        executor: Optional[ThreadPoolExecutor] = None,
     ) -> TaskInfo:
         """
         Submit a generic background callable with task lifecycle tracking.
 
         This is used by callers that need task status visibility but do not
-        map to standard per-stock async analysis flow.
+        map to standard per-stock async analysis flow. ``executor`` runs the
+        task on the caller's own pool (e.g. a single-worker lane for long jobs)
+        instead of the shared analysis pool.
         """
         task_id = task_id or uuid.uuid4().hex
         task_info = TaskInfo(
@@ -502,7 +505,7 @@ class AnalysisTaskQueue:
                 raise ValueError(f"任务 ID 已存在: {task_id}")
             self._tasks[task_id] = task_info
             try:
-                future = self.executor.submit(self._execute_background_task, task_id, run_task)
+                future = (executor or self.executor).submit(self._execute_background_task, task_id, run_task)
             except Exception:
                 del self._tasks[task_id]
                 raise

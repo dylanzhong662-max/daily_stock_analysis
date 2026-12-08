@@ -50,7 +50,41 @@ class RatingHitTest(unittest.TestCase):
         self.assertEqual(list(outcomes), ["5"])
         self.assertTrue(outcomes["5"]["hit"])
         self.assertEqual(ev.compute_outcomes(report, MagicMock(side_effect=AssertionError), "SPY",
-                                             {"5": {}, "20": {}}), {})
+                                             {"5": {}, "20": {}, "60": {}}), {})
+
+    def test_sector_alpha_is_reference_only_and_computed_once(self):
+        report = ev.Report("GOOGL_20261016_100000", "GOOGL", "2026-10-16", "Underweight", Path("."))
+        self.assertEqual(ev.sector_etf({"sector": "Communication Services", "quoteType": "EQUITY"}), "XLC")
+        self.assertIsNone(ev.sector_etf({"sector": "Technology", "quoteType": "ETF"}))
+        self.assertIsNone(ev.sector_etf({}))
+
+        calls = []
+
+        def fetch(ticker, date, days, benchmark):
+            calls.append((days, benchmark))
+            return (0.01, 0.03, days, "x") if days == 5 else (None, None, None, None)
+
+        outcomes = {"5": {"alpha": -0.02, "hit": True}, "20": {"alpha": 0.01, "hit": False}}
+        ev.add_sector_alpha(report, fetch, "XLC", outcomes)
+        self.assertEqual(outcomes["5"]["alpha_sector"], 0.03)
+        self.assertTrue(outcomes["5"]["hit"])  # 命中仍按 SPY alpha
+        self.assertNotIn("sector_benchmark", outcomes["20"])  # ETF 窗口没走完，下次再补
+        ev.add_sector_alpha(report, fetch, "XLC", outcomes)
+        self.assertEqual(calls.count((5, "XLC")), 1)
+
+        etf = {"5": {"alpha": 0.0}}
+        ev.add_sector_alpha(report, MagicMock(side_effect=AssertionError), None, etf)
+        self.assertEqual(etf["5"], {"alpha": 0.0, "sector_benchmark": None, "alpha_sector": None})
+
+    def test_report_source_marker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            self.assertEqual(ev._report_source(path), "manual")
+            (path / "0_reference").mkdir()
+            (path / "0_reference" / "source.json").write_text('{"source": "pool"}', encoding="utf-8")
+            self.assertEqual(ev._report_source(path), "pool")
+            (path / "0_reference" / "source.json").write_text('{"source": "other"}', encoding="utf-8")
+            self.assertEqual(ev._report_source(path), "manual")
 
 
 class MisreadRuleTest(unittest.TestCase):
@@ -349,6 +383,153 @@ class EvaluateReportTest(unittest.TestCase):
         scores = state["scores"]
         self.assertEqual(scores[f"data_misread_count@{ev.RULES_VERSION}"], 3)
         self.assertEqual(scores["rating_hit_5d"], 1)
+
+    def test_audit_counts_scored_once_per_version(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "AAPL_20261116_100000"
+            (path / "0_reference").mkdir(parents=True)
+            (path / "0_reference" / "langfuse.json").write_text('{"trace_id": "t1"}', encoding="utf-8")
+            (path / "complete_report.md").write_text("no figures", encoding="utf-8")
+            audit = {"version": "audit-v1", "summary": "两处不符",
+                     "counts": {"checked": 5, "verified": 2, "mismatch": 2, "unsupported": 1}}
+            (path / "0_reference" / "audit.json").write_text(json.dumps(audit), encoding="utf-8")
+            report = ev.Report(path.name, "AAPL", "2026-11-16", "Hold", path)
+            ctx = ev.EvalContext(fetch_returns=lambda *a: (None, None, 0, None), benchmark_for=lambda t: "SPY",
+                                 revenue_yoy=lambda t, d: [], cpi_yoy=lambda d: None)
+            client = MagicMock()
+            state = {}
+            original = ev.history_rows_at
+            ev.history_rows_at = lambda t, d: None
+            try:
+                ev.evaluate_report(report, state, ctx, ev.ScoreSink(client))
+                ev.evaluate_report(report, state, ctx, ev.ScoreSink(client))
+                summary = ev.summarize([report], {report.report_id: state})
+            finally:
+                ev.history_rows_at = original
+        audit_calls = [c.kwargs for c in client.create_score.call_args_list if c.kwargs["name"].startswith("audit_")]
+        self.assertEqual(sorted((c["name"], c["value"]) for c in audit_calls),
+                         [("audit_mismatch_count", 2), ("audit_unsupported_count", 1)])
+        self.assertEqual(state["scores"]["audit_mismatch_count@audit-v1"], 2)
+        self.assertEqual(summary["audit"], {"reports": 1, "checked": 5, "verified": 2, "mismatch": 2, "unsupported": 1})
+
+
+def _report(ticker, day, rating, source="manual", stamp="100000"):
+    return ev.Report(f"{ticker}_{day.replace('-', '')}_{stamp}", ticker, day, rating, Path("."), source)
+
+
+def _outcome(alpha, rating, sector=None):
+    result = {"raw": alpha, "alpha": alpha, "resolved": "x", "benchmark": "SPY", "hit": ev.rating_hit(rating, alpha)}
+    if sector is not None:
+        result.update(sector_benchmark="XLK", alpha_sector=sector)
+    return result
+
+
+class ScorecardTest(unittest.TestCase):
+    def setUp(self):
+        self.reports = [
+            _report("AAA", "2026-10-01", "Buy", "pool"),
+            _report("BBB", "2026-10-01", "Underweight", "pool"),
+            _report("CCC", "2026-10-02", "Underweight"),
+            _report("DDD", "2026-10-02", "Underweight"),
+            _report("CCC", "2026-10-02", "Overweight", stamp="090000"),  # 同股同日较早的一份，不计入
+            _report("EEE", "2026-10-03", "Hold"),
+        ]
+        bull = {"direction": "bullish", "value": 0.2}
+        bear = {"direction": "bearish", "value": -0.1}
+        self.state = {
+            self.reports[0].report_id: {"outcomes": {"5": _outcome(0.04, "Buy", 0.01), "20": _outcome(0.06, "Buy")},
+                                        "baselines": {"momentum": bull, "consensus": bull, "version": "baselines-v1"}},
+            self.reports[1].report_id: {"outcomes": {"5": _outcome(-0.02, "Underweight")},
+                                        "baselines": {"momentum": bear, "consensus": None}},
+            self.reports[2].report_id: {"outcomes": {"5": _outcome(0.01, "Underweight")},
+                                        "baselines": {"momentum": bull}},
+            self.reports[3].report_id: {"outcomes": {"5": _outcome(-0.03, "Underweight")}},
+            self.reports[4].report_id: {"outcomes": {"5": _outcome(0.5, "Overweight")}},
+            # 旧版状态：没有板块、没有基线
+            self.reports[5].report_id: {"outcomes": {"5": {"raw": 0.0, "alpha": 0.005, "resolved": "x",
+                                                           "benchmark": "SPY", "hit": True}}},
+        }
+
+    def test_spread_skew_and_baselines(self):
+        card = ev.scorecard(self.reports, self.state)
+        self.assertEqual(card["samples"], 5)
+        self.assertEqual(card["sources"], {"manual": 3, "pool": 2})
+        self.assertEqual([d["rating"] for d in card["rating_distribution"]], ["Buy", "Hold", "Underweight"])
+        self.assertIsNone(card["rating_skew"])  # Underweight 3/5 = 60%，没有超过阈值
+        h5 = next(h for h in card["horizons"] if h["days"] == 5)
+        self.assertEqual(h5["n"], 5)
+        self.assertTrue(h5["low_sample"])
+        # 看多 +4%；看空 (-2 + 1 - 3)/3 = -1.333%
+        self.assertAlmostEqual(h5["spread"]["spread_pct"], 5.33, places=2)
+        self.assertIsNone(h5["spread"]["se_pct"])  # 看多只有 1 个样本
+        under = next(r for r in h5["by_rating"] if r["rating"] == "Underweight")
+        self.assertEqual((under["n"], under["hit_rate"]), (3, round(2 / 3, 3)))
+        buy = next(r for r in h5["by_rating"] if r["rating"] == "Buy")
+        self.assertEqual((buy["sector_n"], buy["avg_alpha_sector_pct"]), (1, 1.0))
+        momentum = h5["baselines"]["momentum"]
+        self.assertEqual(momentum["covered"], 3)
+        # 动量看多 AAA +4%、CCC +1%；看空 BBB -2%
+        self.assertAlmostEqual(momentum["spread"]["spread_pct"], 4.5, places=2)
+        # AAA 一致、BBB 一致、CCC 不一致
+        self.assertEqual((momentum["agreement"], momentum["agreement_n"]), (round(2 / 3, 3), 3))
+        self.assertIsNone(h5["baselines"]["consensus"]["spread"])
+        # 评级 [Buy 2, Und −1, Und −1, Und −1, Hold 0] 对 alpha [+4, −2, +1, −3, +0.5]：并列取平均秩
+        self.assertEqual(h5["rank_ic"], {"ic": 0.671, "n": 5, "t": 1.57})
+        self.assertIsNone(momentum["rank_ic"])  # 只覆盖 3 个样本
+        h60 = next(h for h in card["horizons"] if h["days"] == 60)
+        self.assertEqual((h60["n"], h60["spread"], h60["rank_ic"]), (0, None, None))
+
+        row = next(r for r in card["reports"] if r["ticker"] == "AAA")
+        self.assertEqual(row["windows"], [{"days": 5, "alpha_pct": 4.0, "alpha_sector_pct": 1.0},
+                                          {"days": 20, "alpha_pct": 6.0, "alpha_sector_pct": None}])
+        self.assertEqual(row["baselines"], {"momentum": "bullish", "consensus": "bullish"})
+        self.assertEqual(card["reports"][0]["trade_date"], "2026-10-03")
+
+    def test_rank_ic_edges(self):
+        up = [(i, i * 0.01) for i in range(6)]
+        self.assertEqual(ev._rank_ic(up)["ic"], 1.0)
+        self.assertIsNone(ev._rank_ic(up)["t"])
+        self.assertEqual(ev._rank_ic([(i, -i) for i in range(6)])["ic"], -1.0)
+        self.assertIsNone(ev._rank_ic(up[:4]))  # 样本不足
+        self.assertIsNone(ev._rank_ic([(0, i) for i in range(6)]))  # 信号全相同
+        self.assertEqual(ev._ranks([3.0, 1.0, 3.0, 2.0]), [3.5, 1.0, 3.5, 2.0])
+
+    def test_skew_and_source_filter(self):
+        skewed = self.reports[1:4]
+        card = ev.scorecard(skewed, self.state)
+        self.assertEqual(card["rating_skew"], {"rating": "Underweight", "share": 1.0})
+        pool = ev.scorecard(self.reports, self.state, "pool")
+        self.assertEqual(pool["samples"], 2)
+        self.assertEqual({r["ticker"] for r in pool["reports"]}, {"AAA", "BBB"})
+        self.assertEqual(ev.scorecard([], {})["horizons"][0]["n"], 0)
+
+
+class EvaluateContextExtrasTest(unittest.TestCase):
+    def test_sector_and_baselines_written_once(self):
+        report = ev.Report("AAA_20261001_100000", "AAA", "2026-10-01", "Buy", Path("."))
+        baselines = MagicMock(return_value={"momentum": None, "consensus": None, "version": "baselines-v1"})
+        ctx = ev.EvalContext(
+            fetch_returns=lambda t, d, days, b: (0.02, 0.01 if b == "SPY" else 0.005, days, "x"),
+            benchmark_for=lambda t: "SPY", revenue_yoy=lambda t, d: [], cpi_yoy=lambda d: None,
+            sector_benchmark_for=lambda t: "XLK", baselines=baselines,
+        )
+        state = {"rules_version": ev.RULES_VERSION, "rules": {}}
+        ev.evaluate_report(report, state, ctx, ev.ScoreSink(None))
+        ev.evaluate_report(report, state, ctx, ev.ScoreSink(None))
+        self.assertEqual(set(state["outcomes"]), {"5", "20", "60"})
+        self.assertEqual(state["outcomes"]["60"]["alpha_sector"], 0.005)
+        self.assertEqual(baselines.call_count, 1)
+        self.assertIn("rating_alpha_60d", state["scores"])
+
+    def test_baseline_errors_are_retried(self):
+        report = ev.Report("AAA_20261001_100000", "AAA", "2026-10-01", "Buy", Path("."))
+        baselines = MagicMock(return_value={"momentum": None, "errors": {"consensus": "timeout"}})
+        ctx = ev.EvalContext(fetch_returns=lambda *a: (None, None, None, None), benchmark_for=lambda t: "SPY",
+                             revenue_yoy=lambda t, d: [], cpi_yoy=lambda d: None, baselines=baselines)
+        state = {"rules_version": ev.RULES_VERSION, "rules": {}}
+        ev.evaluate_report(report, state, ctx, ev.ScoreSink(None))
+        ev.evaluate_report(report, state, ctx, ev.ScoreSink(None))
+        self.assertEqual(baselines.call_count, 2)
 
 
 if __name__ == "__main__":

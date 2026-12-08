@@ -8,6 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 > For user-friendly release highlights, see the [GitHub Releases](https://github.com/ZhuLinsen/daily_stock_analysis/releases) page.
 
 ## [Unreleased]
+- [新功能] TradingAgents 数据审计：研究时采集每次工具调用的原始返回（`0_reference/tool_outputs.json`）；`TRADINGAGENTS_AUDIT_ENABLED=true` 时研究结束后由评审模型在全新上下文中核对组合经理/研究经理/交易员报告里驱动决策的数字，标注一致 / 与原始数据不符 / 找不到出处，引用必须能在原始返回里按字符串找到，否则降级；结果进报告「数据审计」一节、推送摘要和 Langfuse 分数 `audit_mismatch_count` / `audit_unsupported_count`，只标注、不改评级。
+- [改进] TradingAgents 研究成绩单新增 Rank IC：每个窗口给出 5 档评级与之后 alpha 的 Spearman 秩相关（附 t 值与样本数），并在同一批样本上给出动量、分析师共识基线的 IC。
+- [改进] TradingAgents 深度研究支持排队：研究进行中可继续添加（可一次输入多个代码），按提交顺序逐个运行，页面显示研究队列并可取消排队中的任务；新增 `GET /api/v1/tradingagents/tasks`、`DELETE /api/v1/tradingagents/tasks/{id}`，不再返回 409 `tradingagents_busy`。
+- [改进] TradingAgents 研究去偏：辩论默认 2 轮并改为多空对称（空头独立开场、双方各反驳对方开场）；研究经理按方分组读辩论并附分析师核心要点；交易员输出保留研究经理的 5 档评级含义；组合经理只读本股最近 2 条历史决策。
+- [改进] TradingAgents 上下文聚焦：分析师报告末尾写「核心要点」，多空研究员与风控只读要点；全球新闻最多 15 条、参考块已覆盖的 Polymarket 主题不再重复查询、K 线只给最近 180 天、技术指标去掉非交易日并限制精度；报告与 trace 记录 `pipeline_version`。
+- [新功能] TradingAgents 研究成绩单：评估新增 60 日窗口和相对板块 ETF 的 alpha，以及同日 12-1 月动量、FMP 分析师共识两条基线；「深度研究」页新增成绩单（看多−看空差、评级偏斜提示、逐份报告），接口 `GET /api/v1/tradingagents/scorecard`，CLI `tradingagents_eval scorecard`。
+- [新功能] TradingAgents 固定观察池：`TRADINGAGENTS_WATCH_POOL` / `TRADINGAGENTS_WATCH_POOL_SCHEDULE` 配置后每周自动逐只研究，与网页共用单任务护栏，不推送，报告标记来源供成绩单区分。
 - [新功能] 支持通过 LiteLLM OTEL 回调将 Agent 的模型调用、token 用量、耗时和错误上报到 Langfuse Cloud。
 - [新功能] 个股分析新闻检索接入私有 RAG，按当前股票代码执行 `tickers` 硬过滤后与原网页新闻合并；RAG 不可用时自动降级到原搜索链路。
 - [新功能] 定时调度（RuntimeSchedulerService 与 run_with_schedule 两条路径）新增每日前向结果评估任务，自动运行回测、决策信号与策略意见的结果评估；受既有 `BACKTEST_ENABLED` 开关控制（默认开启）。

@@ -189,7 +189,7 @@ class MemoryPatchTest(unittest.TestCase):
         original = MagicMock(return_value="ctx")
         wrapped = quality._wrap_past_context(original)
         self.assertEqual(wrapped("log", "GOOGL", as_of="2026-10-26"), "ctx")
-        original.assert_called_once_with("log", "GOOGL", n_same=5, n_cross=0, as_of="2026-10-26")
+        original.assert_called_once_with("log", "GOOGL", n_same=2, n_cross=0, as_of="2026-10-26")
 
 
 @unittest.skipUnless(_HAS_TA, "tradingagents not installed")

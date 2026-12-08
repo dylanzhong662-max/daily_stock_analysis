@@ -137,6 +137,24 @@ def test_akshare_call_with_timeout_reaps_timed_out_worker_process() -> None:
     assert leaked == []
 
 
+def test_main_indices_returns_no_data_after_sina_timeout(monkeypatch, caplog) -> None:
+    sina_indices = SimpleNamespace(stock_zh_index_spot_sina=object())
+    monkeypatch.setitem(sys.modules, "akshare", sina_indices)
+
+    def time_out(func, *, timeout, call_name):
+        assert func is sina_indices.stock_zh_index_spot_sina
+        assert timeout == 30.0
+        assert call_name == "ak.stock_zh_index_spot_sina"
+        raise TimeoutError(f"{call_name} 调用超时")
+
+    monkeypatch.setattr("data_provider.akshare_fetcher._akshare_call_with_timeout", time_out)
+
+    fetcher = AkshareFetcher(sleep_min=0, sleep_max=0)
+
+    assert fetcher.get_main_indices(region="cn") is None
+    assert "ak.stock_zh_index_spot_sina 调用超时" in caplog.text
+
+
 @pytest.mark.parametrize(
     ("method_name", "api_name", "call_name"),
     [

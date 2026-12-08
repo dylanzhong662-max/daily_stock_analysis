@@ -1,15 +1,17 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { getBusyTaskId, tradingAgentsApi } from '../tradingAgents';
+import { getDuplicateTaskId, tradingAgentsApi } from '../tradingAgents';
 
-const { get, post } = vi.hoisted(() => ({
+const { get, post, del } = vi.hoisted(() => ({
   get: vi.fn(),
   post: vi.fn(),
+  del: vi.fn(),
 }));
 
 vi.mock('../index', () => ({
   default: {
     get,
     post,
+    delete: del,
   },
 }));
 
@@ -17,6 +19,7 @@ describe('tradingAgentsApi', () => {
   beforeEach(() => {
     get.mockReset();
     post.mockReset();
+    del.mockReset();
   });
 
   it('submits a research task with snake_case payload', async () => {
@@ -73,14 +76,35 @@ describe('tradingAgentsApi', () => {
     );
   });
 
-  it('reads the running task id and the busy task id from a 409', async () => {
+  it('reads the running task id and the duplicate task id from a 409', async () => {
     get.mockResolvedValueOnce({ data: { task_id: null } });
     expect(await tradingAgentsApi.getRunningTaskId()).toBeNull();
 
-    const busy = {
-      response: { status: 409, data: { detail: { error: 'tradingagents_busy', detail: { task_id: 'running-1' } } } },
+    const duplicate = {
+      response: { status: 409, data: { detail: { error: 'tradingagents_duplicate', detail: { task_id: 'queued-1' } } } },
     };
-    expect(getBusyTaskId(busy)).toBe('running-1');
-    expect(getBusyTaskId({ response: { status: 500, data: {} } })).toBeNull();
+    expect(getDuplicateTaskId(duplicate)).toBe('queued-1');
+    expect(getDuplicateTaskId({ response: { status: 409, data: { detail: { error: 'tradingagents_queue_full' } } } })).toBeNull();
+    expect(getDuplicateTaskId({ response: { status: 500, data: {} } })).toBeNull();
+  });
+
+  it('lists and cancels queued research tasks', async () => {
+    get.mockResolvedValueOnce({
+      data: {
+        queue: [{ task_id: 'a', stock_code: 'AAPL', status: 'processing', started_at: '2026-11-05T10:00:00' },
+          { task_id: 'b', stock_code: 'MSFT', status: 'pending' }],
+        recent: [{ task_id: 'c', stock_code: 'NVDA', status: 'completed', rating: 'Hold', report_id: 'NVDA_20261105_090000' }],
+        max_queued: 10,
+      },
+    });
+    const listed = await tradingAgentsApi.listTasks();
+    expect(get).toHaveBeenCalledWith('/api/v1/tradingagents/tasks');
+    expect(listed.queue[0].startedAt).toBe('2026-11-05T10:00:00');
+    expect(listed.recent[0].reportId).toBe('NVDA_20261105_090000');
+    expect(listed.maxQueued).toBe(10);
+
+    del.mockResolvedValueOnce({ data: {} });
+    await tradingAgentsApi.cancelTask('b');
+    expect(del).toHaveBeenCalledWith('/api/v1/tradingagents/tasks/b');
   });
 });

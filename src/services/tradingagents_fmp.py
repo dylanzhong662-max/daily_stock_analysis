@@ -596,6 +596,11 @@ def get_insider_transactions(ticker: str, as_of_date: Optional[str] = None) -> s
     return header + "\n".join(lines)
 
 
+def get_analyst_grades_history(ticker: str, limit: int = 24) -> List[Dict[str, Any]]:
+    """分析师评级人数的月度快照（strongBuy/buy/hold/sell/strongSell），新的在前；评估基线用。"""
+    return _get_client().get("grades-historical", symbol=_fmp_symbol(ticker), limit=limit)
+
+
 # ---------------------------------------------------------------------------
 # 安装补丁 + 配置
 # ---------------------------------------------------------------------------

@@ -45,7 +45,7 @@ pip install -r requirements-tradingagents.txt   # 固定在 v0.6.0 tag
 其余参数直接使用 TradingAgents 原生的 `TRADINGAGENTS_*` 环境变量，例如：
 
 - 模型：`TRADINGAGENTS_LLM_PROVIDER`、`TRADINGAGENTS_DEEP_THINK_LLM`、`TRADINGAGENTS_QUICK_THINK_LLM`、`TRADINGAGENTS_LLM_BACKEND_URL`
-- 辩论轮数：`TRADINGAGENTS_MAX_DEBATE_ROUNDS`、`TRADINGAGENTS_MAX_RISK_ROUNDS`
+- 辩论轮数：`TRADINGAGENTS_MAX_DEBATE_ROUNDS`（未设置时为 2，配合对称辩论，见下文「辩论结构与上下文」）、`TRADINGAGENTS_MAX_RISK_ROUNDS`
 - 输出语言：`TRADINGAGENTS_OUTPUT_LANGUAGE`
 
 完整列表见上游 `tradingagents/default_config.py`。
@@ -139,6 +139,20 @@ DSA 代码会自动转换成 Yahoo 格式：`600519` → `600519.SS`，`hk00700`
 | 内部人交易（FMP） | 明细只保留公开市场买卖（Form 4 代码 P/S）；代扣税、行权、赠与、授予只汇总为类型计数与涉及人员 |
 | 三大报表（SEC / FMP） | 只保留最近 12 个期间列；利润表/现金流的期间指引与同比在裁剪前用完整列计算 |
 
+### 辩论结构与上下文
+
+上游流程是“多头开场 → 空头反驳 → 研究经理”，空头总是最后发言，研究经理只看辩论记录，交易员又把 Underweight 当成 Sell。实测 82 份报告里 54 份最终评级比 4 位分析师的平均更空（`tradingagents_eval.rating_drift`）。研究前安装两组运行时补丁（不改 TradingAgents 包，失败时按上游原流程研究）：
+
+- `src/services/tradingagents_debate.py`
+  - 对称辩论（默认 2 轮）：多头开场 → 空头独立开场（看不到多头）→ 多头反驳空头开场 → 空头反驳多头开场（只看两份开场）。轮数 ≥3 时只修第一轮。
+  - 研究经理：辩论按方分组，哪方在前由 `hash(ticker, 日期)` 决定（同股同日可复现）；前面附裁决说明、各分析师的倾向和「核心要点」。说明里要求只判断方向和强度（风险由风控与组合经理处理，不为稳妥降档），基本面与技术面相反且各有证据时 Hold 合理，与多数分析师相反时须写明推翻它们的证据。保存的辩论记录不变。
+  - 交易员：输出第一行写研究经理的 5 档评级及含义（如“减持：降低仓位，不等于清仓”），风控三方与组合经理据此讨论。
+  - 组合经理的反思记忆只给本股最近 2 条（`tradingagents_quality.PAST_SAME_TICKER`）。
+- `src/services/tradingagents_focus.py`
+  - 4 位分析师的报告末尾写 `## 核心要点`（≤8 条可核对的事实/判断 + 倾向）；多空研究员与 3 位风控只读这一节（找不到或少于 200 字时用原文）。交易员仍读完整技术面报告，保存的报告是完整原文。
+  - 全球新闻最多 15 条；参考块已覆盖的 Polymarket 主题（去掉年份等虚词后互相包含）只返回一句指引；K 线只给最近 180 个自然日；技术指标去掉非交易日行，数值保留 2 位小数（绝对值 <10 时 4 位有效数字）。
+- 版本记在报告 `0_reference/pipeline.json` 和 Langfuse trace metadata 的 `pipeline_version`（当前 `balanced-focus-v2`），用来区分改动前后的样本。
+
 ### 观测（Langfuse）
 
 配置 `LANGFUSE_ENABLED=true`、`LANGFUSE_PUBLIC_KEY`、`LANGFUSE_SECRET_KEY`、`LANGFUSE_BASE_URL` 后，每次研究在 Langfuse 生成一条 trace（`src/services/tradingagents_langfuse.py`）：
@@ -158,6 +172,7 @@ DSA 代码会自动转换成 Yahoo 格式：`600519` → `600519.SS`，`hk00700`
 ```bash
 sudo ./scripts/tradingagents_eval.sh run            # 幂等，可重复跑；--no-judge 跳过 LLM 评审
 sudo ./scripts/tradingagents_eval.sh summary        # 命中率 / 误读 / 评审一致率
+sudo ./scripts/tradingagents_eval.sh scorecard [--source pool]  # 网页成绩单的同一份数据
 sudo ./scripts/tradingagents_eval.sh review-sheet   # 导出 data/tradingagents/eval/review_sheet.csv
 sudo ./scripts/tradingagents_eval.sh import-review data/tradingagents/eval/review_sheet.csv
 # 非人工的参考标签（例如 Claude 按同一 rubric 代评）用 --source claude，分数名后缀为 _claude
@@ -166,8 +181,8 @@ sudo ./scripts/tradingagents_eval.sh import-review data/tradingagents/eval/claud
 
 | 分数 | 类型 | 含义 |
 |---|---|---|
-| `rating_alpha_5d` / `rating_alpha_20d` | NUMERIC（%） | 评级后 5 / 20 个交易日的超额收益：个股涨跌 − 基准（美股 SPY）涨跌，复用 TradingAgents 记忆复盘的算法；窗口未走完不写 |
-| `rating_hit_5d` / `rating_hit_20d` | BOOLEAN | Buy/Overweight 要求 alpha>0，Sell/Underweight 要求 alpha<0，Hold 要求 \|alpha\|≤2% |
+| `rating_alpha_5d` / `_20d` / `_60d` | NUMERIC（%） | 评级后 5 / 20 / 60 个交易日的超额收益：个股涨跌 − 基准（美股 SPY）涨跌，复用 TradingAgents 记忆复盘的算法；窗口未走完不写 |
+| `rating_hit_5d` / `_20d` / `_60d` | BOOLEAN | Buy/Overweight 要求 alpha>0，Sell/Underweight 要求 alpha<0，Hold 要求 \|alpha\|≤2% |
 | `data_misread_count` | NUMERIC | 下面四条规则命中的句子总数；每条规则另有同名分数，说明里附命中句子 |
 | `misread_short_history_ma` | NUMERIC | 分析日价格历史不足 200 行，却引用带数值的 200 日均线 |
 | `misread_yoy` | NUMERIC | 营收同比与申报季度的真实同比（±1pp）都对不上，或 CPI 同比与 FRED 真实同比差超过 0.15pp（分部、环比、预期、TTM/半年口径不比） |
@@ -176,6 +191,7 @@ sudo ./scripts/tradingagents_eval.sh import-review data/tradingagents/eval/claud
 | `report_quality` 及 `report_evidence_grounding` / `report_consistency` / `report_actionability` / `report_balance` | CATEGORICAL | LLM 评审（`TRADINGAGENTS_EVAL_JUDGE_MODEL`，未设时用 `LITELLM_MODEL`；`TRADINGAGENTS_EVAL_JUDGE=true` 时运行）：good / acceptable / poor，说明里是理由 |
 | `report_quality_human` 及 `report_<维度>_human` | CATEGORICAL | 人工评审表导入的分数 |
 | `report_quality_claude` 及 `report_<维度>_claude` | CATEGORICAL | `import-review --source claude` 导入的 Claude 参考标签（不是人工） |
+| `audit_mismatch_count` / `audit_unsupported_count` | NUMERIC | 研究时数据审计（见下）标为“与原始数据不符”/“找不到出处”的条数；按审计版本只写一次 |
 
 - 规则是确定性的，命中句子写在分数说明里，可逐条核对；规则或评审 prompt 升版本（`RULES_VERSION` / `JUDGE_VERSION`）时会另写一份新版本分数，旧分数保留。
 - 人工评审：`review-sheet` 导出的 CSV 不含 LLM 结论；按报告链接（DSA 网页）阅读后在 4 个维度和总体列填 good/acceptable/poor，`import-review` 导入后输出 LLM 与人工的逐维一致率和不一致明细（参考线：总体约 85% 且每类都不差，才算评审可用）。
@@ -186,7 +202,41 @@ sudo ./scripts/tradingagents_eval.sh import-review data/tradingagents/eval/claud
   - 最终评级偏离分析师平均 ≥1 档时，“多空平衡”最多 acceptable（说明里注明 capped），总体分随之重算。
   - 校准：20 份报告的 Claude 参考标签对比，总体一致率 v1 6/20 → v2 14/20（全量重跑；证据 14/20、一致性 10/20、多空平衡 16/20、可操作 20/20）；仍未到 85% 参考线，剩余分歧主要在“一致性”。没有人工标签前，评审分只用来看趋势，不用来单份定论。
 - 没有 trace 的历史报告会用确定性 trace id 回填一条轻量 trace（标签 `backfill`，只有元数据、没有模型调用），时间戳是回填当天；按分析日统计请看 metadata 的 `trade_date`。
-- 评估状态（已写的分数、规则结果、评审结果）在 `data/tradingagents/eval/state.json`；每个分数的终值只写一次。
+- 评估状态（已写的分数、规则结果、评审结果、板块 alpha、基线）在 `data/tradingagents/eval/state.json`；每个分数的终值只写一次。
+
+#### 研究成绩单
+
+「深度研究」页底部的「研究成绩单」（`GET /api/v1/tradingagents/scorecard?source=all|pool|manual`，CLI `scorecard`）只读上面的评估状态，不触发重算。口径：
+
+- **样本**：同股同日多次研究只取最新一份；`source` 区分固定观察池（`pool`）和手动研究（`manual`）。
+- **alpha**：5 / 20 / 60 个交易日，相对 SPY；另记相对板块 SPDR ETF（按 FMP profile 的 sector：XLK/XLC/XLY/XLP/XLE/XLF/XLV/XLI/XLB/XLRE/XLU，ETF 本身不算）的 alpha，只做参考，命中判定仍按 SPY。
+- **核心指标“看多−看空差”**：Buy/Overweight 的平均 alpha 减 Sell/Underweight 的平均 alpha（百分点），附标准误。只看命中率会被评级偏斜误导：评级大多偏空时，大盘一跌命中率就高。某一评级占比超过 60% 时页面会提示“评级偏斜”；窗口样本少于 30 个时标“样本不足”。
+- **基线**（`src/services/tradingagents_baselines.py`，同一批样本上算同一个差值，并给出与 TradingAgents 方向一致的比例）：
+  - 12-1 月动量：研究日之前的收盘价，`close[t-21] / close[t-252] − 1` 为正看多，否则看空；不足一年历史不算。
+  - 分析师共识：FMP `grades-historical` 取研究日当天或之前最近的月度快照，净分 =（强买+买−卖−强卖）/ 总人数，≥0.5 看多、≤0 看空，其余中性。
+  - 基线算出后带版本号（`baselines-v1`）只算一次；接口报错时下次评估重试。
+- **Rank IC**：每个窗口把 5 档评级换成分数（Buy 2、Overweight 1、Hold 0、Underweight −1、Sell −2），与 alpha 算 Spearman 秩相关（并列取平均秩），附近似 t 值 `ic·√((n−2)/(1−ic²))` 和样本数；基线方向按多 1、中性 0、空 −1 在同一批样本上算同一个 IC。样本少于 5 个或信号全相同时不给。IC>0 表示评级越高、之后越跑赢；它看的是整条评级档位的排序，而不只是多空两头。
+- **样本不独立**：同一只股票每周研究一次时，20 / 60 日窗口相互重叠，有效样本少于表面数量，所以同时给出股票只数。
+
+#### 固定观察池
+
+手动研究只覆盖“想到才跑”的股票，样本有挑选偏差。配置 `TRADINGAGENTS_WATCH_POOL`（逗号分隔代码）后，后台每 10 分钟检查一次，到了 `TRADINGAGENTS_WATCH_POOL_SCHEDULE`（默认 `saturday 10:00`，容器本地时区，研究基于美股周五收盘）就按顺序逐只研究：
+
+- 与网页共用单任务护栏（`src/services/tradingagents_tasks.py`）：网页任务在跑时等它结束；观察池任务运行中网页提交会返回 409，页面能看到进度。
+- 报告目录写 `0_reference/source.json`（`{"source": "pool"}`），不推送通知。
+- 进度在 `data/tradingagents/pool_state.json`，重启后从没跑的那只继续；单只失败只记日志、本轮不重试；首次启用时把最近一个触发点记为已完成，不会立即补跑上一周。
+- 费用：每只约 4 分钟、一次完整研究的模型调用；10 只约 40 分钟。
+
+#### 数据审计
+
+研究中的模型只读上游角色的转述，数字可能被读错、算错或编出来。`src/services/tradingagents_audit.py` 在研究结束后另起一次核对，只标注、不改评级：
+
+- **采集**：一个 LangChain 回调随研究记录每次工具调用的名字、标量参数和原始输出，写到报告目录的 `0_reference/tool_outputs.json`（单条最多 4 万字；不开审计也采集，便于排查）。
+- **核对**（`TRADINGAGENTS_AUDIT_ENABLED=true`）：沿用评审模型的配置（`TRADINGAGENTS_EVAL_JUDGE_MODEL` 等，未设时用 `LITELLM_MODEL`），在全新上下文里只给它两样东西：工具原始输出（财报、快照、基本面在前，新闻、社交其次，K 线最后；单条截到 1.2 万字、总量 12 万字，截掉的部分会告诉模型）和组合经理 / 研究经理 / 交易员全文加 4 位分析师的「核心要点」。模型抽出最多 15 条驱动决策的事实性数字（不含目标价、止损、仓位等团队自己的计划），逐条标“一致 / 与原始数据不符 / 找不到出处”，并引用原文。
+- **反编造**：标“一致”或“不符”的引用必须在原始输出里按字符串（空白归一化、忽略大小写）找到，找不到就降级为“找不到出处”并注明。
+- **产出**：`0_reference/audit.json`（逐条结果、计数、模型、`AUDIT_VERSION`、耗时）和 `audit.md`。网页报告详情里显示为「数据审计」一节，推送摘要多一行计数（有不符时带 ⚠️）；`complete_report.html` 由 TradingAgents 生成，不含这一节。评估任务把计数写成 Langfuse 分数。
+- 审计失败（模型不可用、输出无法解析）只记日志，研究结果照常返回；关掉开关即停止审计，采集仍在但没有副作用。
+- 费用：每次研究多一次评审模型调用（输入约 3–4 万 token）。
 
 ### 运行数据目录
 
@@ -202,11 +252,12 @@ sudo ./scripts/tradingagents_eval.sh import-review data/tradingagents/eval/claud
 
 ### Web 页面
 
-侧边栏「深度研究」（`/tradingagents`）：输入美股代码、可选日期和分析师，点「开始研究」后页面每 3 秒轮询进度，完成后展示评级、组合经理决策和各角色报告；右侧列出历史报告，可打开完整 HTML 报告。
+侧边栏「深度研究」（`/tradingagents`）：输入美股代码（可逗号分隔多个）、可选日期和分析师，点「开始研究」/「加入队列」后进入研究队列；页面每 3 秒刷新队列，研究完成后自动刷新历史和成绩单（没在看其他报告时自动打开刚完成的报告）。右侧列出历史报告，可打开完整 HTML 报告。
 
-- 研究在 `stock-server` 进程内运行，**同一时间只允许 1 个任务**（再次提交返回 409 `tradingagents_busy`，页面会自动接管正在运行的任务）。
+- 研究在 `stock-server` 进程内运行，**同一时间只跑 1 个**，其余按提交顺序排队（`src/services/tradingagents_tasks.py`，专用单线程执行器，不占用每日分析的线程池）。研究进行中可以继续添加；最多排 10 个（超出返回 409 `tradingagents_queue_full`），同一只股票同一研究日已在队列中时返回 409 `tradingagents_duplicate`。排队中的任务可在页面取消，已开始的不能中断。固定观察池也排在同一条队列里。
 - 需要 `TRADINGAGENTS_ENABLED=true`；Docker 部署时 `server` 服务内存上限已调到 2G。
-- 任务状态保存在内存里，服务重启会丢失进行中的任务；已生成的报告不受影响。
+- 任务状态和队列保存在内存里，服务重启会丢失进行中和排队中的任务；已生成的报告不受影响。
+- 页面底部是「研究成绩单」，口径见上文「评估 › 研究成绩单」。
 
 ### Polymarket 预测市场参考（自动）
 
@@ -246,9 +297,12 @@ python main.py --tradingagents NVDA --tradingagents-date 2026-09-30 --no-notify
 
 ```
 GET  /api/v1/tradingagents/status            # {enabled, available, version, analysts}
-POST /api/v1/tradingagents/tasks             # 202，请求体 {"stock_code": "AAPL", "trade_date": "2026-09-30", "analysts": ["market","news"]}
-GET  /api/v1/tradingagents/tasks/{task_id}   # status/progress/error；completed 后 result 为下方结构
-GET  /api/v1/tradingagents/running            # {task_id}，当前运行中的任务（无则为 null）
+POST   /api/v1/tradingagents/tasks            # 202，请求体 {"stock_code": "AAPL,NVDA", "trade_date": "2026-09-30", "analysts": ["market","news"]}
+                                              # 每个代码排一个任务；返回 {tasks:[{task_id, position, ...}]}，第一个任务的字段也平铺在顶层
+GET    /api/v1/tradingagents/tasks            # 研究队列 {queue:[运行中+排队中，按顺序], recent:[最近结束的，含 rating/report_id], max_queued}
+DELETE /api/v1/tradingagents/tasks/{task_id}  # 取消排队中的任务；已开始的返回 409
+GET    /api/v1/tradingagents/tasks/{task_id}  # status/progress/error；completed 后 result 为下方结构
+GET    /api/v1/tradingagents/running          # {task_id}，当前运行中的任务（无则为 null）
 GET  /api/v1/tradingagents/reports            # 历史报告列表（report_id/ticker/created_at/rating）
 GET  /api/v1/tradingagents/reports/{id}       # 单份报告各阶段 Markdown
 GET  /api/v1/tradingagents/reports/{id}/html  # 完整 HTML 报告

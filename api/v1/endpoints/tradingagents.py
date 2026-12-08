@@ -2,13 +2,11 @@
 """TradingAgents 多智能体深度研究 API。
 
 一次研究约 20-40 次 LLM 调用、耗时数分钟，因此只提供后台任务接口；
-为控制内存，同一时间只允许一个研究任务运行。
+为控制内存，同一时间只运行一个研究，其余按提交顺序排队（与固定观察池共用一条队列）。
 """
 
 from __future__ import annotations
 
-import threading
-import uuid
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -28,29 +26,25 @@ from src.services.tradingagents_service import (
     read_report,
     report_html_path,
 )
+from src.services.tradingagents_tasks import (
+    MAX_QUEUED,
+    TASK_REPORT_TYPE,
+    TradingAgentsQueueError,
+    active_task_id,
+    cancel_research,
+    list_research_tasks,
+    queue_position,
+    submit_research,
+)
 
 router = APIRouter()
 
-_TASK_REPORT_TYPE = "tradingagents"
-
-# 单任务护栏：TradingAgents 一次运行占用数百 MB 内存，不允许并发
-_run_lock = threading.Lock()
-_running_task_id: Optional[str] = None
-
-
-def _active_task_id() -> Optional[str]:
-    """当前仍在排队/运行的研究任务 id；任务已结束或已被队列清理时返回 None。"""
-    task_id = _running_task_id
-    if not task_id:
-        return None
-    task = get_task_queue().get_task(task_id)
-    if task is None or task.status not in (QueueTaskStatus.PENDING, QueueTaskStatus.PROCESSING):
-        return None
-    return task_id
-
 
 class TradingAgentsTaskRequest(BaseModel):
-    stock_code: str = Field(..., min_length=1, max_length=32)
+    stock_code: str = Field(
+        ..., min_length=1, max_length=400,
+        description=f"股票代码；多个用逗号分隔（最多 {MAX_QUEUED} 个），每个代码排一个研究任务",
+    )
     trade_date: Optional[str] = Field(None, description="YYYY-MM-DD，默认今天")
     analysts: Optional[List[str]] = Field(None, description="market/social/news/fundamentals 子集，默认取配置")
     polymarket_topics: Optional[List[str]] = Field(
@@ -63,12 +57,19 @@ class TradingAgentsTaskRequest(BaseModel):
     )
 
 
-class TradingAgentsTaskAccepted(BaseModel):
+class TradingAgentsQueuedTask(BaseModel):
     task_id: str
     trace_id: str
     status: str = "pending"
     message: str
     stock_code: str
+    position: Optional[int] = Field(None, description="排在前面的任务数（含正在运行的）")
+
+
+class TradingAgentsTaskAccepted(TradingAgentsQueuedTask):
+    """第一个任务的字段平铺在顶层（兼容只提交一只的调用方），全部任务在 ``tasks``。"""
+
+    tasks: List[TradingAgentsQueuedTask] = Field(default_factory=list)
 
 
 class TradingAgentsTaskStatus(BaseModel):
@@ -94,11 +95,38 @@ def tradingagents_status(config: Config = Depends(get_config_dep)) -> Dict[str, 
     return TradingAgentsService(config).status()
 
 
+def _split_codes(raw: str) -> List[str]:
+    codes: List[str] = []
+    for item in raw.replace("，", ",").replace("\n", ",").split(","):
+        code = item.strip().upper()
+        if code and code not in codes:
+            codes.append(code)
+    return codes
+
+
+def _queued(task: Any) -> TradingAgentsQueuedTask:
+    return TradingAgentsQueuedTask(
+        task_id=task.task_id,
+        trace_id=task.trace_id or task.task_id,
+        status=_status_value(task.status),
+        message=task.message or "TradingAgents 研究任务已加入队列",
+        stock_code=task.stock_code,
+        position=queue_position(task.task_id),
+    )
+
+
+def _queue_error(exc: TradingAgentsQueueError) -> HTTPException:
+    return api_error(409, exc.code, exc.message, detail={"task_id": exc.task_id} if exc.task_id else None)
+
+
 @router.post("/tasks", status_code=202, response_model=TradingAgentsTaskAccepted)
 def tradingagents_start_task(
     request: TradingAgentsTaskRequest,
     config: Config = Depends(get_config_dep),
 ) -> TradingAgentsTaskAccepted:
+    codes = _split_codes(request.stock_code)
+    if not codes or len(codes) > MAX_QUEUED or any(len(code) > 32 for code in codes):
+        raise api_error(400, "tradingagents_invalid_codes", f"请提供 1-{MAX_QUEUED} 个股票代码，用逗号分隔")
     service = TradingAgentsService(config)
     try:
         service.ensure_ready()
@@ -107,63 +135,72 @@ def tradingagents_start_task(
     except TradingAgentsError as exc:
         raise _to_http_error(exc) from exc
 
-    global _running_task_id
-    task_id = uuid.uuid4().hex
-    task_queue = get_task_queue()
-
-    def run_research() -> Dict[str, Any]:
-        global _running_task_id
+    # 研究队列（与固定观察池共用）：同一时间只跑一个，其余按顺序排队
+    accepted: List[TradingAgentsQueuedTask] = []
+    for code in codes:
         try:
-            task_queue.update_task_progress(task_id, 10, "TradingAgents 多智能体研究进行中，通常需要 5-10 分钟")
-            return service.analyze(
-                request.stock_code,
+            task = submit_research(
+                service,
+                code,
                 trade_date=request.trade_date,
                 analysts=request.analysts,
                 polymarket_topics=request.polymarket_topics,
                 use_default_polymarket=request.use_default_polymarket,
                 deep_model=request.deep_model,
             )
-        finally:
-            with _run_lock:
-                if _running_task_id == task_id:
-                    _running_task_id = None
+        except TradingAgentsQueueError as exc:
+            if not accepted:
+                raise _queue_error(exc) from exc
+            # 部分已入队：保留已入队的，其余在返回里说明
+            break
+        accepted.append(_queued(task))
+    first = accepted[0]
+    message = first.message
+    if len(accepted) < len(codes):
+        message = f"已加入 {len(accepted)} 个，其余因重复或队列已满未加入"
+    elif len(accepted) > 1:
+        message = f"已加入 {len(accepted)} 个研究任务"
+    return TradingAgentsTaskAccepted(**{**first.model_dump(), "message": message}, tasks=accepted)
 
-    with _run_lock:
-        busy_id = _active_task_id()
-        if busy_id:
-            raise api_error(
-                409,
-                "tradingagents_busy",
-                "已有 TradingAgents 研究任务在运行，请等待完成后再提交",
-                detail={"task_id": busy_id},
-            )
-        _running_task_id = task_id
-        try:
-            task = task_queue.submit_background_task(
-                run_research,
-                stock_code=request.stock_code,
-                stock_name=request.stock_code,
-                report_type=_TASK_REPORT_TYPE,
-                message="TradingAgents 研究任务已提交",
-                task_id=task_id,
-                trace_id=task_id,
-            )
-        except Exception:
-            _running_task_id = None
-            raise
-    return TradingAgentsTaskAccepted(
-        task_id=task.task_id,
-        trace_id=task.trace_id or task.task_id,
-        status=_status_value(task.status),
-        message=task.message or "TradingAgents 研究任务已提交",
-        stock_code=request.stock_code,
-    )
+
+@router.get("/tasks")
+def tradingagents_list_tasks() -> Dict[str, Any]:
+    """研究队列：运行中与排队中的任务（按顺序），以及最近结束的任务。"""
+    listed = list_research_tasks()
+
+    def item(task: Any) -> Dict[str, Any]:
+        result = task.result if isinstance(task.result, dict) else {}
+        return {
+            "task_id": task.task_id,
+            "stock_code": task.stock_code,
+            "status": _status_value(task.status),
+            "message": task.message,
+            "error": task.error,
+            "created_at": task.created_at.isoformat() if task.created_at else None,
+            "started_at": task.started_at.isoformat() if task.started_at else None,
+            "completed_at": task.completed_at.isoformat() if task.completed_at else None,
+            "rating": result.get("rating"),
+            "report_id": result.get("report_id"),
+        }
+
+    return {"queue": [item(t) for t in listed["queue"]], "recent": [item(t) for t in listed["recent"]],
+            "max_queued": MAX_QUEUED}
+
+
+@router.delete("/tasks/{task_id}", response_model=TradingAgentsTaskStatus)
+def tradingagents_cancel_task(task_id: str) -> TradingAgentsTaskStatus:
+    try:
+        task = cancel_research(task_id)
+    except TradingAgentsQueueError as exc:
+        raise _queue_error(exc) from exc
+    return TradingAgentsTaskStatus(task_id=task.task_id, trace_id=task.trace_id or task.task_id,
+                                   status=_status_value(task.status), progress=task.progress, message=task.message)
 
 
 @router.get("/tasks/{task_id}", response_model=TradingAgentsTaskStatus)
 def tradingagents_task_status(task_id: str) -> TradingAgentsTaskStatus:
     task = get_task_queue().get_task(task_id)
-    if task is None or task.report_type != _TASK_REPORT_TYPE:
+    if task is None or task.report_type != TASK_REPORT_TYPE:
         raise api_error(404, "tradingagents_task_not_found", f"TradingAgents 任务 {task_id} 不存在或已过期")
 
     result = task.result if task.status == QueueTaskStatus.COMPLETED and isinstance(task.result, dict) else None
@@ -180,8 +217,17 @@ def tradingagents_task_status(task_id: str) -> TradingAgentsTaskStatus:
 
 @router.get("/running")
 def tradingagents_running_task() -> Dict[str, Optional[str]]:
-    with _run_lock:
-        return {"task_id": _active_task_id()}
+    return {"task_id": active_task_id()}
+
+
+@router.get("/scorecard")
+def tradingagents_scorecard(
+    source: str = Query("all", pattern="^(all|manual|pool)$"),
+) -> Dict[str, Any]:
+    """研究成绩单：只读评估状态，不触发重算（评估循环每 6 小时跑一次）。"""
+    from src.services.tradingagents_eval import load_scorecard
+
+    return load_scorecard(source)
 
 
 @router.get("/reports")

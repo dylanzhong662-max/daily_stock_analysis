@@ -17,12 +17,37 @@ export type TradingAgentsStatus = {
   deepModelDefault?: string | null;
 };
 
-export type TradingAgentsTaskAccepted = {
+export type TradingAgentsQueuedTask = {
   taskId: string;
   traceId: string;
   status: string;
   message: string;
   stockCode: string;
+  /** 排在前面的任务数（含正在运行的）。 */
+  position?: number | null;
+};
+
+export type TradingAgentsTaskAccepted = TradingAgentsQueuedTask & {
+  tasks: TradingAgentsQueuedTask[];
+};
+
+export type TradingAgentsQueueItem = {
+  taskId: string;
+  stockCode: string;
+  status: 'pending' | 'processing' | 'completed' | 'failed' | 'cancelled' | string;
+  message?: string | null;
+  error?: string | null;
+  createdAt?: string | null;
+  startedAt?: string | null;
+  completedAt?: string | null;
+  rating?: string | null;
+  reportId?: string | null;
+};
+
+export type TradingAgentsQueue = {
+  queue: TradingAgentsQueueItem[];
+  recent: TradingAgentsQueueItem[];
+  maxQueued: number;
 };
 
 export type TradingAgentsResult = {
@@ -76,6 +101,77 @@ export type StartTradingAgentsTaskPayload = {
   deepModel?: string;
 };
 
+export type ScorecardSource = 'all' | 'manual' | 'pool';
+export type BaselineName = 'momentum' | 'consensus';
+export type BaselineDirection = 'bullish' | 'bearish' | 'neutral' | null;
+
+/** 看多样本平均 alpha − 看空样本平均 alpha（百分点）。 */
+export type ScorecardSpread = {
+  bullN: number;
+  bearN: number;
+  bullAvgAlphaPct: number | null;
+  bearAvgAlphaPct: number | null;
+  spreadPct: number | null;
+  sePct: number | null;
+};
+
+/** 信号与 alpha 的 Spearman 秩相关；样本少于 5 个或信号全相同时为 null。 */
+export type ScorecardRankIc = {
+  ic: number;
+  n: number;
+  t: number | null;
+};
+
+export type ScorecardHorizon = {
+  days: number;
+  n: number;
+  uniqueTickers: number;
+  lowSample: boolean;
+  byRating: {
+    rating: string;
+    n: number;
+    hitRate: number;
+    avgAlphaPct: number | null;
+    sectorN: number;
+    avgAlphaSectorPct: number | null;
+  }[];
+  spread: ScorecardSpread | null;
+  /** 5 档评级（Buy 2 … Sell −2）对 alpha；旧版服务端没有这个字段。 */
+  rankIc?: ScorecardRankIc | null;
+  baselines: Record<BaselineName, {
+    covered: number;
+    spread: ScorecardSpread | null;
+    agreement: number | null;
+    agreementN: number;
+    rankIc?: ScorecardRankIc | null;
+  }>;
+};
+
+export type ScorecardReportRow = {
+  reportId: string;
+  ticker: string;
+  tradeDate: string;
+  rating?: string | null;
+  source: 'manual' | 'pool';
+  /** 只含已到期的窗口。 */
+  windows: { days: number; alphaPct: number | null; alphaSectorPct: number | null }[];
+  sectorBenchmark?: string | null;
+  baselines: Record<BaselineName, BaselineDirection>;
+};
+
+export type TradingAgentsScorecard = {
+  source: ScorecardSource;
+  samples: number;
+  uniqueTickers: number;
+  sources: Record<'manual' | 'pool', number>;
+  ratingDistribution: { rating: string; count: number }[];
+  ratingSkew: { rating: string; share: number } | null;
+  minSamples: number;
+  /** 5 / 20 / 60 个交易日。 */
+  horizons: ScorecardHorizon[];
+  reports: ScorecardReportRow[];
+};
+
 const BASE = '/api/v1/tradingagents';
 
 export const tradingAgentsApi = {
@@ -101,6 +197,15 @@ export const tradingAgentsApi = {
     return toCamelCase<TradingAgentsTaskStatus>(response.data);
   },
 
+  listTasks: async (): Promise<TradingAgentsQueue> => {
+    const response = await apiClient.get(`${BASE}/tasks`);
+    return toCamelCase<TradingAgentsQueue>(response.data);
+  },
+
+  cancelTask: async (taskId: string): Promise<void> => {
+    await apiClient.delete(`${BASE}/tasks/${encodeURIComponent(taskId)}`);
+  },
+
   getRunningTaskId: async (): Promise<string | null> => {
     const response = await apiClient.get(`${BASE}/running`);
     return toCamelCase<{ taskId: string | null }>(response.data).taskId ?? null;
@@ -116,14 +221,19 @@ export const tradingAgentsApi = {
     return toCamelCase<TradingAgentsReportDetail>(response.data);
   },
 
+  getScorecard: async (source: ScorecardSource = 'all'): Promise<TradingAgentsScorecard> => {
+    const response = await apiClient.get(`${BASE}/scorecard`, { params: { source } });
+    return toCamelCase<TradingAgentsScorecard>(response.data);
+  },
+
   reportHtmlUrl: (reportId: string): string => `${API_BASE_URL}${BASE}/reports/${encodeURIComponent(reportId)}/html`,
 };
 
-/** 409 tradingagents_busy 响应里携带的正在运行的任务 id。 */
-export function getBusyTaskId(error: unknown): string | null {
+/** 409 tradingagents_duplicate 响应里已在队列中的任务 id。 */
+export function getDuplicateTaskId(error: unknown): string | null {
   const detail = (error as { response?: { status?: number; data?: { detail?: { error?: string; detail?: { task_id?: string } } } } })
     ?.response;
-  if (detail?.status !== 409 || detail.data?.detail?.error !== 'tradingagents_busy') {
+  if (detail?.status !== 409 || detail.data?.detail?.error !== 'tradingagents_duplicate') {
     return null;
   }
   return detail.data.detail.detail?.task_id ?? null;

@@ -186,6 +186,13 @@ def build_backtest_evaluation_background_tasks(config: Config) -> List[Dict[str,
     }]
 
 
+def build_tradingagents_pool_background_tasks(config: Config) -> List[Dict[str, Any]]:
+    """TradingAgents 固定观察池的每周研究（未配置观察池时为空）。"""
+    from src.services.tradingagents_pool import build_pool_background_tasks
+
+    return build_pool_background_tasks(config)
+
+
 class RuntimeSchedulerService:
     """Manage scheduled analysis inside the current API/Web/Desktop process."""
 
@@ -304,6 +311,7 @@ class RuntimeSchedulerService:
             return self._background_tasks_provider(config)
         tasks = list(self._current_agent_event_monitor_background_tasks(config))
         tasks.extend(build_backtest_evaluation_background_tasks(config))
+        tasks.extend(build_tradingagents_pool_background_tasks(config))
         return tasks
 
     def _current_agent_event_monitor_background_tasks(self, config: Config) -> List[Dict[str, Any]]:
